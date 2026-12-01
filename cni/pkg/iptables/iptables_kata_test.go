@@ -239,14 +239,19 @@ func TestKataInpodRulesIPv4(t *testing.T) {
 				eth0 := addDummyLink(t, "eth0")
 				addAddr(t, eth0, "10.244.0.5/24")
 				addDefaultRoute(t, eth0, "10.244.0.1")
+				assert.NoError(t, writeSysctl(routeLocalnet, "0"))
 
 				cfg := constructTestConfig()
 				cfg.EnableIPv6 = enableIPv6
 				compareToGolden(t, false, tt.name, createKataRules(t, cfg, tt.podOverrides))
+				// The IPv4 DNS capture and Kata's port-forward NAT need route_localnet.
+				assertRouteLocalnet(t, "1")
 			})
 		}
 	}
 }
+
+const routeLocalnet = "/proc/sys/net/ipv4/conf/all/route_localnet"
 
 // vpcCNIIPv6Pod reproduces a pod of the AWS VPC CNI in IPv6 mode: the pod address
 // and the IPv6 default route on eth0, IPv4 egress through v4if0. With sandboxStarted,
@@ -267,6 +272,7 @@ func vpcCNIIPv6Pod(t *testing.T, sandboxStarted bool) {
 	assert.NoError(t, err)
 	addAddr(t, lo, "2001:db8:1::5/128")
 	addAddr(t, addDummyLink(t, "tap0_kata"), "fe80::a9fe:1/128")
+	addAddr(t, addDummyLink(t, "tap1_kata"), "169.254.0.1/32")
 }
 
 func TestKataInpodRulesIPv6(t *testing.T) {
@@ -284,18 +290,100 @@ func TestKataInpodRulesIPv6(t *testing.T) {
 		for _, sandboxStarted := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/sandboxStarted=%v", tt.name, sandboxStarted), func(t *testing.T) {
 				vpcCNIIPv6Pod(t, sandboxStarted)
-				const routeLocalnet = "/proc/sys/net/ipv4/conf/all/route_localnet"
 				assert.NoError(t, writeSysctl(routeLocalnet, "0"))
 				cfg := constructTestConfig()
 				cfg.EnableIPv6 = true
 				compareToGolden(t, false, tt.name, createKataRules(t, cfg, tt.podOverrides))
-				// route_localnet serves the IPv4 DNS capture only.
-				value, err := ReadSysctl(routeLocalnet)
-				assert.NoError(t, err)
-				assert.Equal(t, value, "0")
+				// The IPv4 egress rules need route_localnet for Kata's port-forward NAT.
+				assertRouteLocalnet(t, "1")
 			})
 		}
 	}
+}
+
+// TestKataInpodRulesIPv6WithoutIPv4Route checks that an IPv6 pod without an IPv4 default
+// route gets the IPv6 rules only.
+func TestKataInpodRulesIPv6WithoutIPv4Route(t *testing.T) {
+	eth0 := addDummyLink(t, "eth0")
+	addAddr(t, eth0, "2001:db8:1::5/128")
+	addDefaultRoute(t, eth0, "fe80::1")
+	assert.NoError(t, writeSysctl(routeLocalnet, "0"))
+
+	cfg := constructTestConfig()
+	cfg.EnableIPv6 = true
+	compareToGolden(t, false, "kata_ipv6_only", createKataRules(t, cfg, config.PodLevelOverrides{Kata: true}))
+	assertRouteLocalnet(t, "0")
+}
+
+// TestKataInpodRulesTapNamedCNIInterface checks that a CNI interface whose name begins
+// with "tap" is treated as a pod interface: its traffic goes to ztunnel's inbound
+// port, not to the outbound port meant for the guest's traffic.
+func TestKataInpodRulesTapNamedCNIInterface(t *testing.T) {
+	uplink := addDummyLink(t, "tapuplink")
+	addAddr(t, uplink, "10.244.0.5/24")
+	addDefaultRoute(t, uplink, "10.244.0.1")
+
+	rules := strings.Join(createKataRules(t, constructTestConfig(), config.PodLevelOverrides{Kata: true}), "\n")
+	for _, rule := range []string{
+		"-A ISTIO_PRERT -i tap0_kata -p tcp -j REDIRECT --to-ports 15001",
+		"-A ISTIO_PRERT -i tapuplink -p tcp -j MARK --set-xmark 0x111/0xfff",
+		"-A ISTIO_OUTPUT -d 10.244.0.5/32 -p tcp --dport 15008 -j MARK --set-xmark 0x111/0xfff",
+	} {
+		if !strings.Contains(rules, rule) {
+			t.Errorf("rule %q missing:\n%s", rule, rules)
+		}
+	}
+	if strings.Contains(rules, "-i tapuplink -p tcp -j REDIRECT") {
+		t.Errorf("tapuplink traffic redirected to ztunnel's outbound port:\n%s", rules)
+	}
+}
+
+func TestIsKataTap(t *testing.T) {
+	for name, want := range map[string]bool{
+		"tap0_kata":  true,
+		"tap17_kata": true,
+		"tapuplink":  false,
+		"tap_kata":   false,
+		"tapX_kata":  false,
+		"tap0_kata0": false,
+		"tap0kata":   false,
+		"eth0":       false,
+	} {
+		if got := isKataTap(name); got != want {
+			t.Errorf("isKataTap(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestDiscoverKataTaps(t *testing.T) {
+	t.Run("one tap per CNI interface with an address", func(t *testing.T) {
+		addAddr(t, addDummyLink(t, "eth0"), "2001:db8:1::5/128")
+		addAddr(t, addDummyLink(t, "tapuplink"), "169.254.172.3/22")
+		// Down, so without even a link-local address: Kata skips it.
+		unconfigured := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "unconfigured"}}
+		assert.NoError(t, netlink.LinkAdd(unconfigured))
+		t.Cleanup(func() { _ = netlink.LinkDel(unconfigured) })
+		assert.Equal(t, discoverKataTaps(), []string{"tap0_kata", "tap1_kata"})
+	})
+	t.Run("existing taps are kept", func(t *testing.T) {
+		// After the sandbox started, with addr_gen_mode none: eth0 has no address left.
+		eth0 := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "eth0"}}
+		assert.NoError(t, netlink.LinkAdd(eth0))
+		t.Cleanup(func() { _ = netlink.LinkDel(eth0) })
+		assert.NoError(t, writeSysctl("/proc/sys/net/ipv6/conf/eth0/addr_gen_mode", "1"))
+		assert.NoError(t, netlink.LinkSetUp(eth0))
+		addAddr(t, addDummyLink(t, "v4if0"), "169.254.172.3/22")
+		addAddr(t, addDummyLink(t, "tap0_kata"), "fe80::a9fe:1/128")
+		addAddr(t, addDummyLink(t, "tap1_kata"), "169.254.0.1/32")
+		assert.Equal(t, discoverKataTaps(), []string{"tap0_kata", "tap1_kata"})
+	})
+}
+
+func assertRouteLocalnet(t *testing.T, want string) {
+	t.Helper()
+	value, err := ReadSysctl(routeLocalnet)
+	assert.NoError(t, err)
+	assert.Equal(t, value, want)
 }
 
 func TestKataInpodRulesDualStack(t *testing.T) {
@@ -339,10 +427,11 @@ func TestDiscoverPodIPs(t *testing.T) {
 	addAddr(t, lo, "192.0.2.9/32")
 	addAddr(t, lo, "2001:db8:1::5/128")
 	addAddr(t, addDummyLink(t, "tap0_kata"), "2001:db8:2::5/128")
+	addAddr(t, addDummyLink(t, "tapuplink"), "10.244.1.5/24")
 
 	v4, v6 := discoverPodIPs()
 	// lo's IPv4 addresses are not pod addresses; the test setup may add 240.240.240.240 there.
-	if want := []netip.Addr{netip.MustParseAddr("10.244.0.5")}; !slices.Equal(v4, want) {
+	if want := []netip.Addr{netip.MustParseAddr("10.244.0.5"), netip.MustParseAddr("10.244.1.5")}; !slices.EqualUnordered(v4, want) {
 		t.Errorf("IPv4: got %v, want %v", v4, want)
 	}
 	if want := []netip.Addr{netip.MustParseAddr("2001:db8:1::5")}; !slices.Equal(v6, want) {
@@ -363,23 +452,32 @@ func TestKataInpodRulesIPv6RoundTrip(t *testing.T) {
 	podOverrides := config.PodLevelOverrides{Kata: true}
 
 	assert.NoError(t, iptConfigurator.CreateInpodRules(scopes.CNIAgent, podOverrides))
-	saved := iptablesSave(t, "ip6tables-save")
-	for _, rule := range []string{
-		"-A ISTIO_PRERT -i eth0 -p tcp -j MARK --set-xmark 0x111/0xfff",
-		"-A ISTIO_PRERT -i tap0_kata -p tcp -j REDIRECT --to-ports 15001",
-		"-A ISTIO_OUTPUT -d 2001:db8:1::5/128 -p tcp -m tcp --dport 15008 -j MARK --set-xmark 0x111/0xfff",
+	for command, rules := range map[string][]string{
+		"ip6tables-save": {
+			"-A ISTIO_PRERT -i eth0 -p tcp -j MARK --set-xmark 0x111/0xfff",
+			"-A ISTIO_PRERT -i tap0_kata -p tcp -j REDIRECT --to-ports 15001",
+			"-A ISTIO_PRERT -i tap1_kata -p tcp -j REDIRECT --to-ports 15001",
+			"-A ISTIO_OUTPUT -d 2001:db8:1::5/128 -p tcp -m tcp --dport 15008 -j MARK --set-xmark 0x111/0xfff",
+		},
+		// IPv4 egress through v4if0.
+		"iptables-save": {
+			"-A ISTIO_PRERT -i v4if0 -p tcp -j MARK --set-xmark 0x111/0xfff",
+			"-A ISTIO_PRERT -i tap1_kata -p tcp -j REDIRECT --to-ports 15001",
+		},
 	} {
-		if !strings.Contains(saved, rule) {
-			t.Errorf("rule %q not applied:\n%s", rule, saved)
+		saved := iptablesSave(t, command)
+		for _, rule := range rules {
+			if !strings.Contains(saved, rule) {
+				t.Errorf("%s: rule %q not applied:\n%s", command, rule, saved)
+			}
 		}
-	}
-	if strings.Contains(iptablesSave(t, "iptables-save"), "ISTIO") {
-		t.Errorf("IPv4 rules applied to an IPv6-only pod")
 	}
 
 	assert.NoError(t, iptConfigurator.DeleteInpodRules(scopes.CNIAgent, podOverrides))
-	if saved := iptablesSave(t, "ip6tables-save"); strings.Contains(saved, "ISTIO") {
-		t.Errorf("rules left behind:\n%s", saved)
+	for _, command := range []string{"iptables-save", "ip6tables-save"} {
+		if saved := iptablesSave(t, command); strings.Contains(saved, "ISTIO") {
+			t.Errorf("%s: rules left behind:\n%s", command, saved)
+		}
 	}
 }
 

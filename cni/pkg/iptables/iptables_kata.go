@@ -17,6 +17,7 @@ package iptables
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"strings"
 
@@ -25,12 +26,14 @@ import (
 
 	"istio.io/istio/cni/pkg/config"
 	istiolog "istio.io/istio/pkg/log"
+	"istio.io/istio/pkg/slices"
+	"istio.io/istio/pkg/util/sets"
 	"istio.io/istio/tools/istio-iptables/pkg/builder"
 )
 
-const kataTapIface = "tap0_kata"
-
 type kataInpodConfig struct {
+	taps []string
+
 	ipv4           bool
 	podGatewayV4   netip.Addr
 	podInterfaceV4 string
@@ -49,9 +52,13 @@ func (cfg *IptablesConfigurator) createInpodRulesKata(log *istiolog.Scope, podOv
 	}
 
 	podIPv4, podIPv6 := discoverPodIPs()
-	// The IPv4 rules are written unless the pod has only IPv6 addresses.
+	defaultV4 := discoverDefaultRoute(unix.AF_INET)
+	// The IPv4 rules are written for a pod with IPv4 addresses or an IPv4 default
+	// route, and for a pod without addresses. An IPv4 default route alone carries
+	// IPv4 egress, like the AWS VPC CNI's v4if0 in IPv6 mode.
 	kataCfg := kataInpodConfig{
-		ipv4:    len(podIPv4) > 0 || len(podIPv6) == 0,
+		taps:    discoverKataTaps(),
+		ipv4:    len(podIPv4) > 0 || defaultV4.gateway.IsValid() || len(podIPv6) == 0,
 		podIPv4: podIPv4,
 		ipv6:    len(podIPv6) > 0,
 		podIPv6: podIPv6,
@@ -60,7 +67,6 @@ func (cfg *IptablesConfigurator) createInpodRulesKata(log *istiolog.Scope, podOv
 	if kataCfg.ipv4 {
 		// Capture the CNI-provided default gateway to SNAT kubelet probe traffic so replies
 		// from the guest return through the pod network namespace.
-		defaultV4 := discoverDefaultRoute(unix.AF_INET)
 		if !defaultV4.gateway.IsValid() || defaultV4.gateway.IsUnspecified() {
 			return fmt.Errorf("kata mode requires a default gateway for probe SNAT")
 		}
@@ -106,9 +112,11 @@ func (cfg *IptablesConfigurator) createInpodRulesKata(log *istiolog.Scope, podOv
 
 	if kataCfg.ipv4 {
 		// DNS interception requires DNATing VM-originated DNS queries to
-		// 127.0.0.1:15053 (ztunnel's DNS proxy). The packet arrives on
-		// tap0_kata with dst=kube-dns; route_localnet must be enabled for the
+		// 127.0.0.1:15053 (ztunnel's DNS proxy). The packet arrives on a
+		// Kata tap with dst=kube-dns; route_localnet must be enabled for the
 		// kernel to route loopback addresses on a non-loopback ingress iface.
+		// The Kata runtime's port-forward NAT depends on it too: it DNATs
+		// connections to 127.0.0.1 to the pod's IPv4 address, behind a tap.
 		if err := writeSysctl("/proc/sys/net/ipv4/conf/all/route_localnet", "1"); err != nil {
 			log.Warnf("kata mode: failed to enable route_localnet (DNS interception may fail): %v", err)
 		}
@@ -173,7 +181,7 @@ func (cfg *IptablesConfigurator) appendInpodRulesKataV4(
 
 	// Kubelet HTTP/TCP probes arrive at eth0 with src HostProbeSNATAddress
 	// (a fixed link-local address set by the host-side Istio CNI rules).
-	// They must continue to the guest through tap0_kata, so exclude them
+	// They must continue to the guest through a Kata tap, so exclude them
 	// from the local-routing mark applied below.
 	// The matching POSTROUTING SNAT further down rewrites the source to
 	// the CNI-provided gateway so the guest can route the reply back.
@@ -194,7 +202,7 @@ func (cfg *IptablesConfigurator) appendInpodRulesKataV4(
 	)
 
 	// Replies for ztunnel-originated connections return from the guest on
-	// tap0_kata. Match packets with a local socket so policy routing sends
+	// a Kata tap. Match packets with a local socket so policy routing sends
 	// them back to ztunnel rather than through normal forwarding.
 	b.AppendRuleV4(ChainInpodPrerouting, "mangle",
 		"-p", "tcp",
@@ -206,24 +214,26 @@ func (cfg *IptablesConfigurator) appendInpodRulesKataV4(
 	if redirectDNS {
 		// VM-originated TCP and UDP DNS: DNAT to 127.0.0.1:15053.
 		// route_localnet=1 (set in createInpodRulesKata) is required.
-		b.AppendRuleV4(ChainInpodPrerouting, "nat",
-			"-i", kataTapIface,
-			"-p", "udp",
-			"-m", "udp",
-			"--dport", "53",
-			"-j", "DNAT",
-			"--to-destination", fmt.Sprintf("127.0.0.1:%d", config.DNSCapturePort),
-		)
-		b.AppendRuleV4(ChainInpodPrerouting, "nat",
-			"-i", kataTapIface,
-			"-p", "tcp",
-			"--dport", "53",
-			"-j", "DNAT",
-			"--to-destination", fmt.Sprintf("127.0.0.1:%d", config.DNSCapturePort),
-		)
+		for _, tap := range kataCfg.taps {
+			b.AppendRuleV4(ChainInpodPrerouting, "nat",
+				"-i", tap,
+				"-p", "udp",
+				"-m", "udp",
+				"--dport", "53",
+				"-j", "DNAT",
+				"--to-destination", fmt.Sprintf("127.0.0.1:%d", config.DNSCapturePort),
+			)
+			b.AppendRuleV4(ChainInpodPrerouting, "nat",
+				"-i", tap,
+				"-p", "tcp",
+				"--dport", "53",
+				"-j", "DNAT",
+				"--to-destination", fmt.Sprintf("127.0.0.1:%d", config.DNSCapturePort),
+			)
+		}
 		// Mark UDP replies from the upstream DNS server so policy routing
 		// delivers them to ztunnel's DNS proxy socket rather than forwarding
-		// them through tap0_kata to the guest.
+		// them through a Kata tap to the guest.
 		b.AppendRuleV4(ChainInpodPrerouting, "mangle",
 			"-i", kataCfg.podInterfaceV4,
 			"-p", "udp",
@@ -233,34 +243,38 @@ func (cfg *IptablesConfigurator) appendInpodRulesKataV4(
 		)
 	}
 
-	// Redirect VM-originated TCP traffic arriving on tap0_kata to ztunnel's
+	// Redirect VM-originated TCP traffic arriving on a Kata tap to ztunnel's
 	// outbound port. Port 53 traffic is handled by the earlier DNS rules.
-	b.AppendRuleV4(ChainInpodPrerouting, "nat",
-		"-i", kataTapIface,
-		"-p", "tcp",
-		"-j", "REDIRECT",
-		"--to-ports", fmt.Sprint(config.ZtunnelOutboundPort),
-	)
+	for _, tap := range kataCfg.taps {
+		b.AppendRuleV4(ChainInpodPrerouting, "nat",
+			"-i", tap,
+			"-p", "tcp",
+			"-j", "REDIRECT",
+			"--to-ports", fmt.Sprint(config.ZtunnelOutboundPort),
+		)
+	}
 
 	// Rewrite the source of kubelet probes to the CNI-provided gateway as
-	// they leave through tap0_kata. The guest already uses this address as
+	// they leave through a Kata tap. The guest already uses this address as
 	// its default gateway, so probe replies return to the pod netns.
 	if kataCfg.podGatewayV4.IsValid() {
 		b.AppendRuleV4(
 			"POSTROUTING", "nat",
 			"-j", ChainHostPostrouting,
 		)
-		b.AppendRuleV4(
-			ChainHostPostrouting, "nat",
-			"-s", cfg.cfg.HostProbeSNATAddress.String(),
-			"-o", kataTapIface,
-			"-j", "SNAT",
-			"--to-source", kataCfg.podGatewayV4.String(),
-		)
+		for _, tap := range kataCfg.taps {
+			b.AppendRuleV4(
+				ChainHostPostrouting, "nat",
+				"-s", cfg.cfg.HostProbeSNATAddress.String(),
+				"-o", tap,
+				"-j", "SNAT",
+				"--to-source", kataCfg.podGatewayV4.String(),
+			)
+		}
 	}
 	// ztunnel may connect to this pod's own HBONE listener through the pod
 	// IP. Mark those connections for local delivery instead of routing them
-	// through tap0_kata into the guest.
+	// through a Kata tap into the guest.
 	for _, ip := range kataCfg.podIPv4 {
 		b.AppendRuleV4(
 			ChainInpodOutput, "mangle",
@@ -299,7 +313,7 @@ func (cfg *IptablesConfigurator) appendInpodRulesKataV4(
 	if redirectDNS {
 		// DNS conntrack-zone separation for ztunnel's proxy-to-upstream
 		// DNS forwarding. The normal OUTPUT redirect is not needed because
-		// workload DNS originates in the guest and enters through tap0_kata;
+		// workload DNS originates in the guest and enters through a Kata tap;
 		// ztunnel's own DNS traffic carries mark 0x539.
 		// See https://github.com/istio/istio/issues/33469
 		b.AppendRuleV4(
@@ -329,7 +343,7 @@ func (cfg *IptablesConfigurator) appendInpodRulesKataV4(
 // IPv4 rules, with two differences:
 //   - Kubelet probes are not SNATed: the guest's replies to the probe address
 //     follow its default route back through the pod netns.
-//   - DNS is not captured: a packet arriving on tap0_kata cannot be DNATed to
+//   - DNS is not captured: a packet arriving on a Kata tap cannot be DNATed to
 //     ztunnel's DNS proxy on ::1, because IPv6 has no route_localnet. The guest's
 //     IPv6 DNS replies arrive on the pod interface like ztunnel's would, so they
 //     cannot be marked for local delivery either.
@@ -346,7 +360,7 @@ func (cfg *IptablesConfigurator) appendInpodRulesKataV6(
 	b.AppendRuleV6("OUTPUT", "mangle", "-j", ChainInpodOutput)
 	b.AppendRuleV6("PREROUTING", "nat", "-j", ChainInpodPrerouting)
 
-	// Kubelet probes continue to the guest through tap0_kata.
+	// Kubelet probes continue to the guest through a Kata tap.
 	b.AppendRuleV6(ChainInpodPrerouting, "mangle",
 		"-s", probeSource,
 		"-p", "tcp",
@@ -367,12 +381,14 @@ func (cfg *IptablesConfigurator) appendInpodRulesKataV6(
 		"--set-xmark", inpodTproxyMark,
 	)
 	// Redirect VM-originated TCP traffic to ztunnel's outbound port.
-	b.AppendRuleV6(ChainInpodPrerouting, "nat",
-		"-i", kataTapIface,
-		"-p", "tcp",
-		"-j", "REDIRECT",
-		"--to-ports", fmt.Sprint(config.ZtunnelOutboundPort),
-	)
+	for _, tap := range kataCfg.taps {
+		b.AppendRuleV6(ChainInpodPrerouting, "nat",
+			"-i", tap,
+			"-p", "tcp",
+			"-j", "REDIRECT",
+			"--to-ports", fmt.Sprint(config.ZtunnelOutboundPort),
+		)
+	}
 	// ztunnel's connections to this pod's own HBONE listener are delivered locally.
 	for _, ip := range kataCfg.podIPv6 {
 		b.AppendRuleV6(ChainInpodOutput, "mangle",
@@ -459,11 +475,67 @@ func selectDefaultRoute(routes []netlink.Route, linkName func(index int) (string
 	return defaultRoute{}
 }
 
+// discoverKataTaps returns the names of the tap interfaces Kata creates for the pod
+// in the current netns. Kata's runtime creates one tap per non-loopback interface
+// that has an address, named tap0_kata, tap1_kata, and so on. The rules are
+// written at CNI ADD, before the taps exist, so their names are derived from the
+// CNI's interfaces. Taps that already exist are included too. Interfaces are
+// never matched by prefix: a CNI interface whose name begins with "tap" is not a
+// Kata tap.
+//
+// An interface added to the pod after this runs, by a later Multus delegate for
+// example, gets a Kata tap that these rules do not cover: the guest's traffic
+// through it is not captured as outbound traffic.
+func discoverKataTaps() []string {
+	links, err := netlink.LinkList()
+	if err != nil {
+		log.Warnf("failed to list links: %v", err)
+		return nil
+	}
+	taps := sets.New[string]()
+	cniInterfaces := 0
+	for _, link := range links {
+		attrs := link.Attrs()
+		if attrs.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if isKataTap(attrs.Name) {
+			taps.Insert(attrs.Name)
+			continue
+		}
+		addrs, err := netlink.AddrList(link, netlink.FAMILY_ALL)
+		if err != nil {
+			log.Debugf("failed to list addresses for %s: %v", attrs.Name, err)
+			continue
+		}
+		if slices.FindFunc(addrs, func(a netlink.Addr) bool { return !a.IP.IsLoopback() }) != nil {
+			cniInterfaces++
+		}
+	}
+	for i := range cniInterfaces {
+		taps.Insert(fmt.Sprintf("tap%d_kata", i))
+	}
+	return sets.SortedList(taps)
+}
+
+// isKataTap reports whether name is a Kata tap interface name: tap<index>_kata.
+func isKataTap(name string) bool {
+	index, ok := strings.CutPrefix(name, "tap")
+	if !ok {
+		return false
+	}
+	index, ok = strings.CutSuffix(index, "_kata")
+	if !ok || index == "" {
+		return false
+	}
+	return strings.Trim(index, "0123456789") == ""
+}
+
 // discoverPodIPs returns non-loopback, non-link-local IPv4 and IPv6 addresses
-// from non-tap interfaces in the current netns. It decides which address
+// from the interfaces other than Kata taps in the current netns. It decides which address
 // families Kata mode captures, and is used for Kata self-hairpin handling,
 // where ztunnel-originated HBONE traffic to the pod's own IP must be delivered
-// locally instead of routed through tap0_kata to the guest.
+// locally instead of routed through a Kata tap to the guest.
 func discoverPodIPs() ([]netip.Addr, []netip.Addr) {
 	var v4, v6 []netip.Addr
 	links, err := netlink.LinkList()
@@ -474,7 +546,7 @@ func discoverPodIPs() ([]netip.Addr, []netip.Addr) {
 
 	for _, link := range links {
 		name := link.Attrs().Name
-		if strings.HasPrefix(name, "tap") {
+		if isKataTap(name) {
 			continue
 		}
 		for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
