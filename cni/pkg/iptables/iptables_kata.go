@@ -130,6 +130,11 @@ func (cfg *IptablesConfigurator) createInpodRulesKata(log *istiolog.Scope, podOv
 	if err := kataConfigurator.addInpodMarkIPRule(); err != nil {
 		return err
 	}
+	if kataCfg.ipv6 {
+		if err := kataConfigurator.nlDeps.AddKataHairpinIPRule(); err != nil {
+			return err
+		}
+	}
 
 	log.Debug("Adding iptables rules (kata mode)")
 	if err := kataConfigurator.executeCommands(log, b); err != nil {

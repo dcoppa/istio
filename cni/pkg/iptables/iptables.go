@@ -125,6 +125,9 @@ func (cfg *IptablesConfigurator) DeleteInpodRules(
 	log.Debug("deleting iptables rules")
 	cfg.executeDeleteCommands(log, podOverrides.Kata)
 	inpodErrs = append(inpodErrs, cfg.delInpodMarkIPRule(), cfg.delLoopbackRoute())
+	if podOverrides.Kata {
+		inpodErrs = append(inpodErrs, cfg.nlDeps.DelKataHairpinIPRule())
+	}
 	return errors.Join(inpodErrs...)
 }
 

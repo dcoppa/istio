@@ -75,6 +75,50 @@ func forEachInpodMarkIPRule(cfg *cniconfig.AmbientConfig, f func(*netlink.Rule) 
 	return nil
 }
 
+// AddKataHairpinIPRule adds the IPv6 rule
+//
+//	ip -6 rule add oif lo pref 32763 lookup 100
+//
+// for a Kata pod. ztunnel's connections to the pod's own HBONE port take the
+// Kata tap's link-local address as their source, because Kata routes the pod's
+// address into the guest with that preferred source. They are delivered locally
+// through lo by the inpod mark rule, and for a link-local peer the kernel looks
+// up the routes of the replies on the interface the connection arrived on: lo.
+// This rule gives those lookups the local route of table 100.
+func AddKataHairpinIPRule() error {
+	err := netlink.RuleAdd(kataHairpinIPRule())
+	if errors.Is(err, unix.EEXIST) {
+		log.Debugf("Ignoring exists error adding kata hairpin ip rule: %v", err)
+		return nil
+	}
+	return err
+}
+
+// DelKataHairpinIPRule deletes the rule added by AddKataHairpinIPRule. It is called
+// for every Kata pod, IPv4-only ones included, so an absent rule is not an error.
+func DelKataHairpinIPRule() error {
+	return ignoreAbsentRule(netlink.RuleDel(kataHairpinIPRule()))
+}
+
+// ignoreAbsentRule ignores the errors that mean a rule cannot exist: ENOENT, no
+// such rule, and EAFNOSUPPORT, no policy routing for the rule's address family in
+// the kernel.
+func ignoreAbsentRule(err error) error {
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EAFNOSUPPORT) {
+		return nil
+	}
+	return err
+}
+
+func kataHairpinIPRule() *netlink.Rule {
+	rule := netlink.NewRule()
+	rule.Family = unix.AF_INET6
+	rule.OifName = "lo"
+	rule.Table = cniconfig.RouteTableInbound
+	rule.Priority = 32763
+	return rule
+}
+
 func AddLoopbackRoutes(cfg *cniconfig.AmbientConfig) error {
 	return forEachLoopbackRoute(cfg, "add", netlink.RouteReplace)
 }

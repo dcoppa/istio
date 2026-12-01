@@ -201,6 +201,8 @@ type fakeIptablesDeps struct {
 	DelInpodMarkIPRuleCnt atomic.Int32
 	AddLoopbackRoutesCnt  atomic.Int32
 	DelLoopbackRoutesCnt  atomic.Int32
+	AddKataHairpinCnt     atomic.Int32
+	DelKataHairpinCnt     atomic.Int32
 }
 
 var _ iptables.NetlinkDependencies = &fakeIptablesDeps{}
@@ -222,6 +224,16 @@ func (r *fakeIptablesDeps) AddLoopbackRoutes(cfg *config.AmbientConfig) error {
 
 func (r *fakeIptablesDeps) DelLoopbackRoutes(cfg *config.AmbientConfig) error {
 	r.DelLoopbackRoutesCnt.Add(1)
+	return nil
+}
+
+func (r *fakeIptablesDeps) AddKataHairpinIPRule() error {
+	r.AddKataHairpinCnt.Add(1)
+	return nil
+}
+
+func (r *fakeIptablesDeps) DelKataHairpinIPRule() error {
+	r.DelKataHairpinCnt.Add(1)
 	return nil
 }
 

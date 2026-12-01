@@ -21,6 +21,8 @@ type NetlinkDependencies interface {
 	DelInpodMarkIPRule(cfg *config.AmbientConfig) error
 	AddLoopbackRoutes(cfg *config.AmbientConfig) error
 	DelLoopbackRoutes(cfg *config.AmbientConfig) error
+	AddKataHairpinIPRule() error
+	DelKataHairpinIPRule() error
 }
 
 func RealNlDeps() NetlinkDependencies {
@@ -45,6 +47,14 @@ func (r *realDeps) DelLoopbackRoutes(cfg *config.AmbientConfig) error {
 	return DelLoopbackRoutes(cfg)
 }
 
+func (r *realDeps) AddKataHairpinIPRule() error {
+	return AddKataHairpinIPRule()
+}
+
+func (r *realDeps) DelKataHairpinIPRule() error {
+	return DelKataHairpinIPRule()
+}
+
 type emptyDeps struct{}
 
 func EmptyNlDeps() NetlinkDependencies {
@@ -64,5 +74,13 @@ func (r *emptyDeps) AddLoopbackRoutes(cfg *config.AmbientConfig) error {
 }
 
 func (r *emptyDeps) DelLoopbackRoutes(cfg *config.AmbientConfig) error {
+	return nil
+}
+
+func (r *emptyDeps) AddKataHairpinIPRule() error {
+	return nil
+}
+
+func (r *emptyDeps) DelKataHairpinIPRule() error {
 	return nil
 }

@@ -43,6 +43,14 @@ func DelLoopbackRoutes(cfg *config.AmbientConfig) error {
 	return errors.New("not implemented on this platform")
 }
 
+func AddKataHairpinIPRule() error {
+	return errors.New("not implemented on this platform")
+}
+
+func DelKataHairpinIPRule() error {
+	return errors.New("not implemented on this platform")
+}
+
 func discoverPodIPs() ([]netip.Addr, []netip.Addr) {
 	return nil, nil
 }

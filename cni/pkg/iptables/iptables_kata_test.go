@@ -17,12 +17,15 @@
 package iptables
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	// Create a new network namespace. This will have the 'lo' interface ready but nothing else.
 	_ "github.com/howardjohn/unshare-go/netns"
@@ -540,4 +543,181 @@ func addDummyLink(t *testing.T, name string) netlink.Link {
 
 func formatRoute(r defaultRoute) string {
 	return fmt.Sprintf("via %v dev %q", r.gateway, r.iface)
+}
+
+// TestKataHairpinIPv6 reproduces ztunnel's connection to the pod's own HBONE port in the
+// netns Kata's IPv6 l3forwarding model leaves behind, with the real rules and routes.
+func TestKataHairpinIPv6(t *testing.T) {
+	setup(t)
+	const podAddr = "2001:db8:1::5"
+	addDefaultRoute(t, addDummyLink(t, "eth0"), "fe80::1")
+	tap0 := addDummyLink(t, "tap0_kata")
+	addAddr(t, tap0, "fe80::a9fe:1/128")
+	// The pod address is on lo without a local route, and routes into the guest through
+	// the tap, with the tap's address as preferred source.
+	lo, err := netlink.LinkByName("lo")
+	assert.NoError(t, err)
+	addr, err := netlink.ParseAddr(podAddr + "/128")
+	assert.NoError(t, err)
+	addr.Flags = unix.IFA_F_NODAD | unix.IFA_F_NOPREFIXROUTE
+	assert.NoError(t, netlink.AddrAdd(lo, addr))
+	t.Cleanup(func() { _ = netlink.AddrDel(lo, addr) })
+	deleteLocalRoute(t, addr.IPNet)
+	assert.NoError(t, netlink.RouteAdd(&netlink.Route{
+		LinkIndex: tap0.Attrs().Index,
+		Dst:       addr.IPNet,
+		Src:       net.ParseIP("fe80::a9fe:1"),
+	}))
+
+	listener, err := net.Listen("tcp6", "[::]:15008")
+	assert.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	cfg := constructTestConfig()
+	cfg.EnableIPv6 = true
+	deps := &dep.RealDependencies{}
+	_, iptConfigurator, err := NewIptablesConfigurator(cfg, cfg, deps, deps, RealNlDeps())
+	assert.NoError(t, err)
+	podOverrides := config.PodLevelOverrides{Kata: true}
+	assert.NoError(t, iptConfigurator.CreateInpodRules(scopes.CNIAgent, podOverrides))
+	t.Cleanup(func() { assert.NoError(t, iptConfigurator.DeleteInpodRules(scopes.CNIAgent, podOverrides)) })
+
+	assert.NoError(t, dialAsZtunnel(podAddr))
+
+	// Without the hairpin rule, the replies find no route.
+	assert.NoError(t, DelKataHairpinIPRule())
+	if err := dialAsZtunnel(podAddr); err == nil {
+		t.Fatal("connected without the hairpin rule: the test no longer reproduces the failure")
+	}
+}
+
+func TestKataHairpinIPRule(t *testing.T) {
+	for range 2 {
+		assert.NoError(t, AddKataHairpinIPRule())
+	}
+	rules, err := netlink.RuleListFiltered(netlink.FAMILY_V6, &netlink.Rule{Priority: 32763}, netlink.RT_FILTER_PRIORITY)
+	assert.NoError(t, err)
+	assert.Equal(t, len(rules), 1)
+	assert.Equal(t, rules[0].OifName, "lo")
+	assert.Equal(t, rules[0].Table, 100)
+
+	for range 2 {
+		assert.NoError(t, DelKataHairpinIPRule())
+	}
+	rules, err = netlink.RuleListFiltered(netlink.FAMILY_V6, &netlink.Rule{Priority: 32763}, netlink.RT_FILTER_PRIORITY)
+	assert.NoError(t, err)
+	assert.Equal(t, len(rules), 0)
+}
+
+// TestKataHairpinIPRuleOnlyForIPv6 checks that the hairpin rule is added for pods with
+// IPv6 addresses only, and deleted for every Kata pod.
+func TestKataHairpinIPRuleOnlyForIPv6(t *testing.T) {
+	cases := []struct {
+		name    string
+		pod     func(t *testing.T)
+		wantAdd int
+	}{
+		{name: "IPv6", pod: func(t *testing.T) { vpcCNIIPv6Pod(t, false) }, wantAdd: 1},
+		{name: "IPv4", pod: func(t *testing.T) {
+			eth0 := addDummyLink(t, "eth0")
+			addAddr(t, eth0, "10.244.0.5/24")
+			addDefaultRoute(t, eth0, "10.244.0.1")
+		}, wantAdd: 0},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.pod(t)
+			cfg := constructTestConfig()
+			cfg.EnableIPv6 = true
+			ext := &dep.DependenciesStub{}
+			nlDeps := &recordingNlDeps{}
+			_, iptConfigurator, err := NewIptablesConfigurator(cfg, cfg, ext, ext, nlDeps)
+			assert.NoError(t, err)
+			podOverrides := config.PodLevelOverrides{Kata: true}
+			assert.NoError(t, iptConfigurator.CreateInpodRules(scopes.CNIAgent, podOverrides))
+			assert.Equal(t, nlDeps.addKataHairpin, tt.wantAdd)
+			assert.NoError(t, iptConfigurator.DeleteInpodRules(scopes.CNIAgent, podOverrides))
+			assert.Equal(t, nlDeps.delKataHairpin, 1)
+		})
+	}
+}
+
+type recordingNlDeps struct {
+	emptyDeps
+	addKataHairpin int
+	delKataHairpin int
+}
+
+func (r *recordingNlDeps) AddKataHairpinIPRule() error {
+	r.addKataHairpin++
+	return nil
+}
+
+func (r *recordingNlDeps) DelKataHairpinIPRule() error {
+	r.delKataHairpin++
+	return nil
+}
+
+// dialAsZtunnel connects to addr's HBONE port with ztunnel's socket mark.
+func dialAsZtunnel(addr string) error {
+	dialer := net.Dialer{
+		Timeout: 2 * time.Second,
+		Control: func(_, _ string, raw syscall.RawConn) error {
+			var markErr error
+			if err := raw.Control(func(fd uintptr) {
+				markErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, config.InpodMark)
+			}); err != nil {
+				return err
+			}
+			return markErr
+		},
+	}
+	conn, err := dialer.Dial("tcp6", net.JoinHostPort(addr, "15008"))
+	if conn != nil {
+		_ = conn.Close()
+	}
+	return err
+}
+
+// deleteLocalRoute deletes the local route the kernel installs for a new address, which
+// Kata's l3forwarding model removes. The kernel installs it asynchronously.
+func deleteLocalRoute(t *testing.T, dst *net.IPNet) {
+	t.Helper()
+	filter := &netlink.Route{Table: unix.RT_TABLE_LOCAL, Dst: dst}
+	for range 100 {
+		routes, err := netlink.RouteListFiltered(netlink.FAMILY_V6, filter, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_DST)
+		assert.NoError(t, err)
+		if len(routes) > 0 {
+			assert.NoError(t, netlink.RouteDel(&routes[0]))
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("no local route for %v", dst)
+}
+
+func TestIgnoreAbsentRule(t *testing.T) {
+	for _, tt := range []struct {
+		err  error
+		want error
+	}{
+		{err: nil, want: nil},
+		{err: unix.ENOENT, want: nil},
+		{err: unix.EAFNOSUPPORT, want: nil},
+		{err: fmt.Errorf("delete rule: %w", unix.EAFNOSUPPORT), want: nil},
+		{err: unix.EPERM, want: unix.EPERM},
+	} {
+		if got := ignoreAbsentRule(tt.err); !errors.Is(got, tt.want) || (got == nil) != (tt.want == nil) {
+			t.Errorf("ignoreAbsentRule(%v) = %v, want %v", tt.err, got, tt.want)
+		}
+	}
 }
