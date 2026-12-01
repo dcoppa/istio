@@ -45,11 +45,11 @@ func (cfg *IptablesConfigurator) createInpodRulesKata(log *istiolog.Scope, podOv
 
 	// Capture the CNI-provided default gateway to SNAT kubelet probe traffic so replies
 	// from the guest return through the pod network namespace.
-	gatewayV4, _, podInterface := discoverDefaultGateway()
-	if gatewayV4.IsUnspecified() {
+	defaultV4 := discoverDefaultRoute(unix.AF_INET)
+	if !defaultV4.gateway.IsValid() || defaultV4.gateway.IsUnspecified() {
 		return fmt.Errorf("kata mode requires a default gateway for probe SNAT")
 	}
-	if podInterface == "" {
+	if defaultV4.iface == "" {
 		return fmt.Errorf("kata mode requires an interface for the default route")
 	}
 	podIPv4, podIPv6 := discoverPodIPs()
@@ -57,8 +57,8 @@ func (cfg *IptablesConfigurator) createInpodRulesKata(log *istiolog.Scope, podOv
 		return fmt.Errorf("kata mode does not support IPv6 pod addresses: %v", podIPv6)
 	}
 	kataCfg := kataInpodConfig{
-		podGatewayV4: gatewayV4,
-		podInterface: podInterface,
+		podGatewayV4: defaultV4.gateway,
+		podInterface: defaultV4.iface,
 		podIPv4:      podIPv4,
 	}
 
@@ -282,45 +282,61 @@ func (cfg *IptablesConfigurator) appendInpodRulesKata(
 	return b
 }
 
-// discoverDefaultGateway returns the IPv4 and IPv6 default-route gateways,
-// along with the IPv4 default-route interface, in the current netns. It is
-// used for Kata-mode probe SNAT and host-facing traffic interception.
-func discoverDefaultGateway() (netip.Addr, netip.Addr, string) {
-	var v4, v6 netip.Addr
-	var v4Interface string
-	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
-		routes, err := netlink.RouteList(nil, family)
+// defaultRoute is the default route of one address family: its gateway and the
+// interface it leaves through.
+type defaultRoute struct {
+	gateway netip.Addr
+	iface   string
+}
+
+// discoverDefaultRoute returns the default route of the given address family
+// (unix.AF_INET or unix.AF_INET6) in the current netns. It is used for
+// Kata-mode probe SNAT and host-facing traffic interception. A pod can have a
+// different default route per family, on different interfaces: the AWS VPC CNI
+// in IPv6 mode routes IPv4 through an egress-only interface, for example.
+func discoverDefaultRoute(family int) defaultRoute {
+	routes, err := netlink.RouteList(nil, family)
+	if err != nil {
+		log.Debugf("failed to list routes for family %d: %v", family, err)
+		return defaultRoute{}
+	}
+	return selectDefaultRoute(routes, func(index int) (string, error) {
+		link, err := netlink.LinkByIndex(index)
 		if err != nil {
-			log.Debugf("failed to list routes for family %d: %v", family, err)
+			return "", err
+		}
+		return link.Attrs().Name, nil
+	})
+}
+
+// selectDefaultRoute returns the first default route with a gateway in routes.
+// The interface is left empty when linkName cannot resolve it.
+func selectDefaultRoute(routes []netlink.Route, linkName func(index int) (string, error)) defaultRoute {
+	for _, r := range routes {
+		// Default route: no Dst, or a zero-length prefix. An all-zero destination with a
+		// longer prefix, such as ::/1, is not a default route.
+		if r.Dst != nil {
+			if ones, _ := r.Dst.Mask.Size(); ones != 0 {
+				continue
+			}
+		}
+		if r.Gw == nil {
 			continue
 		}
-		for _, r := range routes {
-			// Default route: no Dst (or zero-length network).
-			if r.Dst != nil && r.Dst.IP != nil && !r.Dst.IP.IsUnspecified() {
-				continue
-			}
-			if r.Gw == nil {
-				continue
-			}
-			addr, ok := netip.AddrFromSlice(r.Gw)
-			if !ok {
-				continue
-			}
-			addr = addr.Unmap()
-			if family == unix.AF_INET && !v4.IsValid() {
-				v4 = addr
-				link, err := netlink.LinkByIndex(r.LinkIndex)
-				if err != nil {
-					log.Debugf("failed to find default-route interface %d: %v", r.LinkIndex, err)
-					continue
-				}
-				v4Interface = link.Attrs().Name
-			} else if family == unix.AF_INET6 && !v6.IsValid() {
-				v6 = addr
-			}
+		addr, ok := netip.AddrFromSlice(r.Gw)
+		if !ok {
+			continue
 		}
+		route := defaultRoute{gateway: addr.Unmap()}
+		name, err := linkName(r.LinkIndex)
+		if err != nil {
+			log.Debugf("failed to find default-route interface %d: %v", r.LinkIndex, err)
+			return route
+		}
+		route.iface = name
+		return route
 	}
-	return v4, v6, v4Interface
+	return defaultRoute{}
 }
 
 // discoverPodIPs returns non-loopback, non-link-local IPv4 and IPv6 addresses
