@@ -173,7 +173,7 @@ func (cfg *IptablesConfigurator) executeDeleteCommands(log *istiolog.Scope, kata
 	iptablesVariant := []dep.IptablesVersion{}
 	iptablesVariant = append(iptablesVariant, cfg.iptV)
 
-	if cfg.cfg.EnableIPv6 && !kata {
+	if cfg.cfg.EnableIPv6 {
 		iptablesVariant = append(iptablesVariant, cfg.ipt6V)
 	}
 
