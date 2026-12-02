@@ -84,11 +84,70 @@ func (Version) EnumDescriptor() ([]byte, []int) {
 	return file_zdsapi_zds_proto_rawDescGZIP(), []int{0}
 }
 
+// The node agent assigns DNS capture addresses when the workload's DNS queries reach the pod
+// network namespace on a network interface rather than from local sockets, as when the workload
+// runs in a virtual machine with Kata Containers, and DNATs the queries to them. ztunnel then also
+// binds the workload's DNS proxy on them, on the DNS proxy port. The addresses are fixed:
+// 169.254.7.53 and fd16:9254:7127:1337:ffff:ffff:ffff:53.
+type DnsCaptureAddresses int32
+
+const (
+	DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_NONE          DnsCaptureAddresses = 0
+	DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV4          DnsCaptureAddresses = 1
+	DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV4_AND_IPV6 DnsCaptureAddresses = 2
+)
+
+// Enum value maps for DnsCaptureAddresses.
+var (
+	DnsCaptureAddresses_name = map[int32]string{
+		0: "DNS_CAPTURE_ADDRESSES_NONE",
+		1: "DNS_CAPTURE_ADDRESSES_IPV4",
+		2: "DNS_CAPTURE_ADDRESSES_IPV4_AND_IPV6",
+	}
+	DnsCaptureAddresses_value = map[string]int32{
+		"DNS_CAPTURE_ADDRESSES_NONE":          0,
+		"DNS_CAPTURE_ADDRESSES_IPV4":          1,
+		"DNS_CAPTURE_ADDRESSES_IPV4_AND_IPV6": 2,
+	}
+)
+
+func (x DnsCaptureAddresses) Enum() *DnsCaptureAddresses {
+	p := new(DnsCaptureAddresses)
+	*p = x
+	return p
+}
+
+func (x DnsCaptureAddresses) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (DnsCaptureAddresses) Descriptor() protoreflect.EnumDescriptor {
+	return file_zdsapi_zds_proto_enumTypes[1].Descriptor()
+}
+
+func (DnsCaptureAddresses) Type() protoreflect.EnumType {
+	return &file_zdsapi_zds_proto_enumTypes[1]
+}
+
+func (x DnsCaptureAddresses) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use DnsCaptureAddresses.Descriptor instead.
+func (DnsCaptureAddresses) EnumDescriptor() ([]byte, []int) {
+	return file_zdsapi_zds_proto_rawDescGZIP(), []int{1}
+}
+
 type ZdsHello struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Version       Version                `protobuf:"varint,1,opt,name=version,proto3,enum=istio.workload.zds.Version" json:"version,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Version Version                `protobuf:"varint,1,opt,name=version,proto3,enum=istio.workload.zds.Version" json:"version,omitempty"`
+	// Whether ztunnel's DNS proxy is enabled and binds the DNS capture addresses given in
+	// AddWorkload. Without it, nothing answers on them, and the node agent must not redirect DNS
+	// queries there. ztunnel always sets it: false means its DNS proxy is disabled, and unset
+	// means a ztunnel that predates the DNS capture addresses.
+	DnsCaptureAddresses *bool `protobuf:"varint,2,opt,name=dns_capture_addresses,json=dnsCaptureAddresses,proto3,oneof" json:"dns_capture_addresses,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *ZdsHello) Reset() {
@@ -126,6 +185,13 @@ func (x *ZdsHello) GetVersion() Version {
 		return x.Version
 	}
 	return Version_NOT_USED
+}
+
+func (x *ZdsHello) GetDnsCaptureAddresses() bool {
+	if x != nil && x.DnsCaptureAddresses != nil {
+		return *x.DnsCaptureAddresses
+	}
+	return false
 }
 
 type WorkloadInfo struct {
@@ -191,11 +257,14 @@ func (x *WorkloadInfo) GetServiceAccount() string {
 // Add a workload to the ztunnel. This will be accompanied by ancillary data containing
 // the workload's netns file descriptor.
 type AddWorkload struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Uid           string                 `protobuf:"bytes,1,opt,name=uid,proto3" json:"uid,omitempty"`
-	WorkloadInfo  *WorkloadInfo          `protobuf:"bytes,2,opt,name=workload_info,json=workloadInfo,proto3" json:"workload_info,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Uid          string                 `protobuf:"bytes,1,opt,name=uid,proto3" json:"uid,omitempty"`
+	WorkloadInfo *WorkloadInfo          `protobuf:"bytes,2,opt,name=workload_info,json=workloadInfo,proto3" json:"workload_info,omitempty"`
+	// The DNS capture addresses the node agent assigned in the pod network namespace, for the
+	// workload's DNS proxy to also listen on.
+	DnsCaptureAddresses DnsCaptureAddresses `protobuf:"varint,3,opt,name=dns_capture_addresses,json=dnsCaptureAddresses,proto3,enum=istio.workload.zds.DnsCaptureAddresses" json:"dns_capture_addresses,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *AddWorkload) Reset() {
@@ -240,6 +309,13 @@ func (x *AddWorkload) GetWorkloadInfo() *WorkloadInfo {
 		return x.WorkloadInfo
 	}
 	return nil
+}
+
+func (x *AddWorkload) GetDnsCaptureAddresses() DnsCaptureAddresses {
+	if x != nil {
+		return x.DnsCaptureAddresses
+	}
+	return DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_NONE
 }
 
 // Keep workload that we can't find in the fd cache. This can only be sent before SnapshotSent is sent
@@ -602,16 +678,19 @@ var File_zdsapi_zds_proto protoreflect.FileDescriptor
 
 const file_zdsapi_zds_proto_rawDesc = "" +
 	"\n" +
-	"\x10zdsapi/zds.proto\x12\x12istio.workload.zds\"A\n" +
+	"\x10zdsapi/zds.proto\x12\x12istio.workload.zds\"\x94\x01\n" +
 	"\bZdsHello\x125\n" +
-	"\aversion\x18\x01 \x01(\x0e2\x1b.istio.workload.zds.VersionR\aversion\"}\n" +
+	"\aversion\x18\x01 \x01(\x0e2\x1b.istio.workload.zds.VersionR\aversion\x127\n" +
+	"\x15dns_capture_addresses\x18\x02 \x01(\bH\x00R\x13dnsCaptureAddresses\x88\x01\x01B\x18\n" +
+	"\x16_dns_capture_addresses\"}\n" +
 	"\fWorkloadInfo\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12'\n" +
-	"\x0fservice_account\x18\x03 \x01(\tR\x0eserviceAccountJ\x04\b\x04\x10\x05R\ftrust_domain\"f\n" +
+	"\x0fservice_account\x18\x03 \x01(\tR\x0eserviceAccountJ\x04\b\x04\x10\x05R\ftrust_domain\"\xc3\x01\n" +
 	"\vAddWorkload\x12\x10\n" +
 	"\x03uid\x18\x01 \x01(\tR\x03uid\x12E\n" +
-	"\rworkload_info\x18\x02 \x01(\v2 .istio.workload.zds.WorkloadInfoR\fworkloadInfo\" \n" +
+	"\rworkload_info\x18\x02 \x01(\v2 .istio.workload.zds.WorkloadInfoR\fworkloadInfo\x12[\n" +
+	"\x15dns_capture_addresses\x18\x03 \x01(\x0e2'.istio.workload.zds.DnsCaptureAddressesR\x13dnsCaptureAddresses\" \n" +
 	"\fKeepWorkload\x12\x10\n" +
 	"\x03uid\x18\x01 \x01(\tR\x03uid\"\x1f\n" +
 	"\vDelWorkload\x12\x10\n" +
@@ -630,7 +709,11 @@ const file_zdsapi_zds_proto_rawDesc = "" +
 	"\apayload*\x1f\n" +
 	"\aVersion\x12\f\n" +
 	"\bNOT_USED\x10\x00\x12\x06\n" +
-	"\x02V1\x10\x01B\fZ\n" +
+	"\x02V1\x10\x01*~\n" +
+	"\x13DnsCaptureAddresses\x12\x1e\n" +
+	"\x1aDNS_CAPTURE_ADDRESSES_NONE\x10\x00\x12\x1e\n" +
+	"\x1aDNS_CAPTURE_ADDRESSES_IPV4\x10\x01\x12'\n" +
+	"#DNS_CAPTURE_ADDRESSES_IPV4_AND_IPV6\x10\x02B\fZ\n" +
 	"pkg/zdsapib\x06proto3"
 
 var (
@@ -645,33 +728,35 @@ func file_zdsapi_zds_proto_rawDescGZIP() []byte {
 	return file_zdsapi_zds_proto_rawDescData
 }
 
-var file_zdsapi_zds_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_zdsapi_zds_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
 var file_zdsapi_zds_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_zdsapi_zds_proto_goTypes = []any{
 	(Version)(0),             // 0: istio.workload.zds.Version
-	(*ZdsHello)(nil),         // 1: istio.workload.zds.ZdsHello
-	(*WorkloadInfo)(nil),     // 2: istio.workload.zds.WorkloadInfo
-	(*AddWorkload)(nil),      // 3: istio.workload.zds.AddWorkload
-	(*KeepWorkload)(nil),     // 4: istio.workload.zds.KeepWorkload
-	(*DelWorkload)(nil),      // 5: istio.workload.zds.DelWorkload
-	(*SnapshotSent)(nil),     // 6: istio.workload.zds.SnapshotSent
-	(*Ack)(nil),              // 7: istio.workload.zds.Ack
-	(*WorkloadRequest)(nil),  // 8: istio.workload.zds.WorkloadRequest
-	(*WorkloadResponse)(nil), // 9: istio.workload.zds.WorkloadResponse
+	(DnsCaptureAddresses)(0), // 1: istio.workload.zds.DnsCaptureAddresses
+	(*ZdsHello)(nil),         // 2: istio.workload.zds.ZdsHello
+	(*WorkloadInfo)(nil),     // 3: istio.workload.zds.WorkloadInfo
+	(*AddWorkload)(nil),      // 4: istio.workload.zds.AddWorkload
+	(*KeepWorkload)(nil),     // 5: istio.workload.zds.KeepWorkload
+	(*DelWorkload)(nil),      // 6: istio.workload.zds.DelWorkload
+	(*SnapshotSent)(nil),     // 7: istio.workload.zds.SnapshotSent
+	(*Ack)(nil),              // 8: istio.workload.zds.Ack
+	(*WorkloadRequest)(nil),  // 9: istio.workload.zds.WorkloadRequest
+	(*WorkloadResponse)(nil), // 10: istio.workload.zds.WorkloadResponse
 }
 var file_zdsapi_zds_proto_depIdxs = []int32{
 	0, // 0: istio.workload.zds.ZdsHello.version:type_name -> istio.workload.zds.Version
-	2, // 1: istio.workload.zds.AddWorkload.workload_info:type_name -> istio.workload.zds.WorkloadInfo
-	3, // 2: istio.workload.zds.WorkloadRequest.add:type_name -> istio.workload.zds.AddWorkload
-	4, // 3: istio.workload.zds.WorkloadRequest.keep:type_name -> istio.workload.zds.KeepWorkload
-	5, // 4: istio.workload.zds.WorkloadRequest.del:type_name -> istio.workload.zds.DelWorkload
-	6, // 5: istio.workload.zds.WorkloadRequest.snapshot_sent:type_name -> istio.workload.zds.SnapshotSent
-	7, // 6: istio.workload.zds.WorkloadResponse.ack:type_name -> istio.workload.zds.Ack
-	7, // [7:7] is the sub-list for method output_type
-	7, // [7:7] is the sub-list for method input_type
-	7, // [7:7] is the sub-list for extension type_name
-	7, // [7:7] is the sub-list for extension extendee
-	0, // [0:7] is the sub-list for field type_name
+	3, // 1: istio.workload.zds.AddWorkload.workload_info:type_name -> istio.workload.zds.WorkloadInfo
+	1, // 2: istio.workload.zds.AddWorkload.dns_capture_addresses:type_name -> istio.workload.zds.DnsCaptureAddresses
+	4, // 3: istio.workload.zds.WorkloadRequest.add:type_name -> istio.workload.zds.AddWorkload
+	5, // 4: istio.workload.zds.WorkloadRequest.keep:type_name -> istio.workload.zds.KeepWorkload
+	6, // 5: istio.workload.zds.WorkloadRequest.del:type_name -> istio.workload.zds.DelWorkload
+	7, // 6: istio.workload.zds.WorkloadRequest.snapshot_sent:type_name -> istio.workload.zds.SnapshotSent
+	8, // 7: istio.workload.zds.WorkloadResponse.ack:type_name -> istio.workload.zds.Ack
+	8, // [8:8] is the sub-list for method output_type
+	8, // [8:8] is the sub-list for method input_type
+	8, // [8:8] is the sub-list for extension type_name
+	8, // [8:8] is the sub-list for extension extendee
+	0, // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_zdsapi_zds_proto_init() }
@@ -679,6 +764,7 @@ func file_zdsapi_zds_proto_init() {
 	if File_zdsapi_zds_proto != nil {
 		return
 	}
+	file_zdsapi_zds_proto_msgTypes[0].OneofWrappers = []any{}
 	file_zdsapi_zds_proto_msgTypes[7].OneofWrappers = []any{
 		(*WorkloadRequest_Add)(nil),
 		(*WorkloadRequest_Keep)(nil),
@@ -693,7 +779,7 @@ func file_zdsapi_zds_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_zdsapi_zds_proto_rawDesc), len(file_zdsapi_zds_proto_rawDesc)),
-			NumEnums:      1,
+			NumEnums:      2,
 			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   0,
