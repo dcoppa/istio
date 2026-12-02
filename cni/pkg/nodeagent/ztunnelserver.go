@@ -181,7 +181,7 @@ func (z *ztunnelServer) handleConn(ctx context.Context, conn ZtunnelConnection) 
 		return err
 	}
 
-	log.WithLabels("version", m.Version).Infof("received hello from ztunnel")
+	log.WithLabels("version", m.Version, "dnsCaptureAddresses", m.GetDnsCaptureAddresses()).Infof("received hello from ztunnel")
 	log.Debug("sending snapshot to ztunnel")
 	if err := z.sendSnapshot(ctx, conn); err != nil {
 		return err
