@@ -48,6 +48,9 @@ const (
 // listens on it.
 var DNSCaptureIPv4 = netip.AddrFrom4([4]byte{169, 254, 7, 53})
 
+// DNSCaptureIPv6 is the IPv6 DNS capture address. It needs to match DNS_CAPTURE_IPV6 in ztunnel.
+var DNSCaptureIPv6 = netip.MustParseAddr("fd16:9254:7127:1337:ffff:ffff:ffff:53")
+
 // PodDNSOverride represents DNS proxy configuration for a pod
 type PodDNSOverride int
 

@@ -51,6 +51,7 @@ enum DnsCaptureAddresses {
   DNS_CAPTURE_ADDRESSES_NONE = 0;
   DNS_CAPTURE_ADDRESSES_IPV4 = 1;
   DNS_CAPTURE_ADDRESSES_IPV4_AND_IPV6 = 2;
+  DNS_CAPTURE_ADDRESSES_IPV6 = 3;
 }
 
 // Add a workload to the ztunnel. This will be accompanied by ancillary data containing

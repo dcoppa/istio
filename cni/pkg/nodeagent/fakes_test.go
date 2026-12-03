@@ -248,25 +248,25 @@ func (r *fakeIptablesDeps) DelKataHairpinIPRule() error {
 	return nil
 }
 
-func (r *fakeIptablesDeps) AddKataDNSCaptureAddress() error {
+func (r *fakeIptablesDeps) AddKataDNSCaptureAddresses(_, _ bool) error {
 	r.AddKataDNSCaptureCnt.Add(1)
 	return nil
 }
 
-func (r *fakeIptablesDeps) DelKataDNSCaptureAddress() error {
+func (r *fakeIptablesDeps) DelKataDNSCaptureAddresses() error {
 	r.DelKataDNSCaptureCnt.Add(1)
 	return nil
 }
 
-func (r *fakeIptablesDeps) HasKataDNSCaptureAddress() (bool, error) {
-	return false, nil
+func (r *fakeIptablesDeps) HasKataDNSCaptureAddresses() (bool, bool, error) {
+	return false, false, nil
 }
 
 func (r *fakeIptablesDeps) ExpireKataGuestDNSConnections() error {
 	return nil
 }
 
-func (r *fakeIptablesDeps) ExpireKataPassThroughDNSConnections() error {
+func (r *fakeIptablesDeps) ExpireKataPassThroughDNSConnections(_, _ bool) error {
 	return nil
 }
 

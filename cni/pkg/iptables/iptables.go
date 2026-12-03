@@ -129,7 +129,7 @@ func (cfg *IptablesConfigurator) DeleteInpodRules(
 	cfg.executeDeleteCommands(log, podOverrides.Kata)
 	inpodErrs = append(inpodErrs, cfg.delInpodMarkIPRule(), cfg.delLoopbackRoute())
 	if podOverrides.Kata {
-		inpodErrs = append(inpodErrs, cfg.nlDeps.DelKataHairpinIPRule(), cfg.nlDeps.DelKataDNSCaptureAddress())
+		inpodErrs = append(inpodErrs, cfg.nlDeps.DelKataHairpinIPRule(), cfg.nlDeps.DelKataDNSCaptureAddresses())
 	}
 	return errors.Join(inpodErrs...)
 }

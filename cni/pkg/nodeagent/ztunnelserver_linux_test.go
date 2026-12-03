@@ -1136,11 +1136,20 @@ func TestDNSCaptureAddressesInNetns(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, got, zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_NONE)
 
-	assert.NoError(t, iptables.AddKataDNSCaptureAddress())
-	defer func() { assert.NoError(t, iptables.DelKataDNSCaptureAddress()) }()
-	got, err = dnsCaptureAddresses(ns)
-	assert.NoError(t, err)
-	assert.Equal(t, got, zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV4)
+	for _, tt := range []struct {
+		ipv4, ipv6 bool
+		want       zdsapi.DnsCaptureAddresses
+	}{
+		{ipv4: true, want: zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV4},
+		{ipv6: true, want: zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV6},
+		{ipv4: true, ipv6: true, want: zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV4_AND_IPV6},
+	} {
+		assert.NoError(t, iptables.AddKataDNSCaptureAddresses(tt.ipv4, tt.ipv6))
+		got, err = dnsCaptureAddresses(ns)
+		assert.NoError(t, err)
+		assert.Equal(t, got, tt.want)
+		assert.NoError(t, iptables.DelKataDNSCaptureAddresses())
+	}
 
 	_, notNetns, closeNotNetns := podAndNetns()
 	defer closeNotNetns.Close()

@@ -55,7 +55,12 @@ COMMIT
 * nat
 -N ISTIO_PRERT
 -N ISTIO_POSTRT
+-N ISTIO_KATA_DNS
 -A PREROUTING -j ISTIO_PRERT
+-A ISTIO_PRERT -i tap0_kata -p udp -m udp --dport 53 -j ISTIO_KATA_DNS
+-A ISTIO_PRERT -i tap0_kata -p tcp --dport 53 -j ISTIO_KATA_DNS
+-A ISTIO_PRERT -i tap1_kata -p udp -m udp --dport 53 -j ISTIO_KATA_DNS
+-A ISTIO_PRERT -i tap1_kata -p tcp --dport 53 -j ISTIO_KATA_DNS
 -A ISTIO_PRERT -i tap0_kata -p tcp -j REDIRECT --to-ports 15001
 -A ISTIO_PRERT -i tap1_kata -p tcp -j REDIRECT --to-ports 15001
 -A POSTROUTING -j ISTIO_POSTRT

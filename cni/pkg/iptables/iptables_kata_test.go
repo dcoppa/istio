@@ -435,6 +435,9 @@ func TestDiscoverPodIPs(t *testing.T) {
 	assert.NoError(t, err)
 	addAddr(t, lo, "192.0.2.9/32")
 	addAddr(t, lo, "2001:db8:1::5/128")
+	// The DNS capture addresses are on lo too, but they are not the pod's.
+	assert.NoError(t, AddKataDNSCaptureAddresses(true, true))
+	t.Cleanup(func() { assert.NoError(t, DelKataDNSCaptureAddresses()) })
 	addAddr(t, addDummyLink(t, "tap0_kata"), "2001:db8:2::5/128")
 	addAddr(t, addDummyLink(t, "tapuplink"), "10.244.1.5/24")
 
@@ -666,7 +669,12 @@ type recordingNlDeps struct {
 	// after them.
 	ext                     *natStub
 	hasDNSCaptureAddress    bool
+	hasDNSCaptureAddressV6  bool
 	hasDNSCaptureAddressErr error
+	// addedFamilies and passThroughFamilies record the families of the last assignment of
+	// the DNS capture addresses, and of the last expiry of the connections that pass through.
+	addedFamilies           [2]bool
+	passThroughFamilies     [2]bool
 	addDNSCaptureAddressErr error
 	delDNSCaptureAddressErr error
 	addDNSCaptureAddress    int
@@ -688,27 +696,29 @@ func (r *recordingNlDeps) ExpireKataGuestDNSConnections() error {
 	return nil
 }
 
-func (r *recordingNlDeps) ExpireKataPassThroughDNSConnections() error {
+func (r *recordingNlDeps) ExpireKataPassThroughDNSConnections(ipv4, ipv6 bool) error {
 	r.expirePassThrough++
+	r.passThroughFamilies = [2]bool{ipv4, ipv6}
 	if r.ext != nil {
 		r.restoresAtPassThrough = len(r.ext.restores)
 	}
 	return r.expirePassThroughErr
 }
 
-func (r *recordingNlDeps) HasKataDNSCaptureAddress() (bool, error) {
-	return r.hasDNSCaptureAddress, r.hasDNSCaptureAddressErr
+func (r *recordingNlDeps) HasKataDNSCaptureAddresses() (bool, bool, error) {
+	return r.hasDNSCaptureAddress, r.hasDNSCaptureAddressV6, r.hasDNSCaptureAddressErr
 }
 
-func (r *recordingNlDeps) AddKataDNSCaptureAddress() error {
+func (r *recordingNlDeps) AddKataDNSCaptureAddresses(ipv4, ipv6 bool) error {
 	r.addDNSCaptureAddress++
+	r.addedFamilies = [2]bool{ipv4, ipv6}
 	if r.ext != nil {
 		r.restoresAtAdd = len(r.ext.restores)
 	}
 	return r.addDNSCaptureAddressErr
 }
 
-func (r *recordingNlDeps) DelKataDNSCaptureAddress() error {
+func (r *recordingNlDeps) DelKataDNSCaptureAddresses() error {
 	r.delDNSCaptureAddress++
 	if r.ext != nil {
 		r.restoresAtDel = len(r.ext.restores)
@@ -791,6 +801,8 @@ type natStub struct {
 	// positive, and all of them if it is negative.
 	failRestoreAfter int
 	restores         []string
+	// restoreBinaries are the binaries of the restores, iptables-restore or ip6tables-restore.
+	restoreBinaries []string
 }
 
 func (s *natStub) Run(log *istiolog.Scope, quiet bool, cmd iptablesconstants.IptablesCmd, iptVer *dep.IptablesVersion,
@@ -802,6 +814,7 @@ func (s *natStub) Run(log *istiolog.Scope, quiet bool, cmd iptablesconstants.Ipt
 			return nil, err
 		}
 		s.restores = append(s.restores, strings.TrimSpace(string(input)))
+		s.restoreBinaries = append(s.restoreBinaries, iptVer.DetectedRestoreBinary)
 		if s.failRestoreAfter < 0 || (s.failRestoreAfter > 0 && len(s.restores) > s.failRestoreAfter) {
 			return nil, errors.New("iptables-restore failure")
 		}
@@ -814,6 +827,17 @@ func (s *natStub) Run(log *istiolog.Scope, quiet bool, cmd iptablesconstants.Ipt
 		return bytes.NewBufferString(s.nat), nil
 	}
 	return s.DependenciesStub.Run(log, quiet, cmd, iptVer, stdin, args...)
+}
+
+// rulesOf returns the restores of binary that do not switch the DNS redirection.
+func (s *natStub) rulesOf(binary string) string {
+	var rules []string
+	for i, restore := range s.restores {
+		if s.restoreBinaries[i] == binary && !strings.HasPrefix(restore, "*nat\n:"+ChainKataDNS) {
+			rules = append(rules, restore)
+		}
+	}
+	return strings.Join(rules, "\n")
 }
 
 // switches returns the restores that switch the DNS redirection, and rules the others.
@@ -829,7 +853,7 @@ func (s *natStub) switches() (switches, rules []string) {
 }
 
 // installedKataDNS is ChainKataDNS as iptables-save prints it, DNATing to dnsProxy.
-func installedKataDNS(dnsProxy string) string {
+func savedKataDNS(dnsProxy string) string {
 	return ":" + ChainKataDNS + " - [0:0]\n" + kataDNSRule("udp", dnsProxy) + "\n" + kataDNSRule("tcp", dnsProxy) + "\n"
 }
 
@@ -837,7 +861,7 @@ func installedKataDNS(dnsProxy string) string {
 // capture address when its rules are created: the rules keep the DNAT that is installed, and
 // the address is assigned, before the rules, when the pod's ztunnel serves it.
 func TestKataDNSCaptureAddressRules(t *testing.T) {
-	installedCapture := installedKataDNS(kataDNSProxyCapture)
+	installedCapture := savedKataDNS(kataDNSProxyCapture)
 	// bypassed is ChainKataDNS when DNS capture is bypassed: empty.
 	bypassed := ":" + ChainKataDNS + " - [0:0]\n"
 	const bypass, passThrough = "bypass", "pass-through"
@@ -862,9 +886,12 @@ func TestKataDNSCaptureAddressRules(t *testing.T) {
 		installed string
 		// taps is the number of Kata taps, 1 if unset.
 		taps int
-		// ipv6 is true for a pod with IPv6 addresses, and split when its DNS ports are
-		// already split.
-		ipv6, split bool
+		// ipv6 is true for a pod with IPv6 addresses, noIPv4 for one without IPv4, and split
+		// when its DNS ports are already split.
+		ipv6, noIPv4, split bool
+		// wantV6Capture is true when the IPv6 DNS queries are DNATed to the IPv6 DNS capture
+		// address.
+		wantV6Capture bool
 		// The DNAT target of the rules, bypass or none, and what happens to the address.
 		want                string
 		wantAdd, wantRemove bool
@@ -892,7 +919,7 @@ func TestKataDNSCaptureAddressRules(t *testing.T) {
 		},
 		{
 			name: "DNS proxy disabled when redirected", pod: ipv4Pod, dns: config.PodDNSEnabled, disabled: true,
-			installed: installedKataDNS(kataDNSProxyLoopback), want: kataDNSProxyLoopback,
+			installed: savedKataDNS(kataDNSProxyLoopback), want: kataDNSProxyLoopback,
 		},
 		{
 			name: "DNS proxy disabled when redirected to the address", pod: ipv4Pod, dns: config.PodDNSEnabled, disabled: true,
@@ -902,6 +929,11 @@ func TestKataDNSCaptureAddressRules(t *testing.T) {
 		// they are redirected to the DNS capture address, also with a DNS proxy disabled.
 		{name: "IPv6", ipv6: true, pod: ipv6Pod, dns: config.PodDNSEnabled, assign: true, taps: 2, want: passThrough, wantAdd: true},
 		{name: "IPv6 redirected", ipv6: true, pod: ipv6Pod, dns: config.PodDNSEnabled, installed: installedCapture, taps: 2, want: kataDNSProxyCapture},
+		// The IPv6 queries are redirected to the IPv6 DNS capture address once it is installed.
+		{
+			name: "IPv6 redirected to the IPv6 address", ipv6: true, pod: ipv6Pod, dns: config.PodDNSEnabled,
+			installed: savedKataDNS(kataDNSProxyCaptureV6), taps: 2, want: passThrough, wantV6Capture: true,
+		},
 		// The guest's DNS connections are expired once, when its DNS ports are split.
 		{
 			name: "IPv6, ports split", ipv6: true, pod: ipv6Pod, dns: config.PodDNSEnabled, taps: 2, want: passThrough,
@@ -910,8 +942,8 @@ func TestKataDNSCaptureAddressRules(t *testing.T) {
 		},
 		{name: "IPv6, DNS proxy disabled", ipv6: true, pod: ipv6Pod, dns: config.PodDNSEnabled, disabled: true, taps: 2, want: passThrough},
 		{name: "IPv6, DNS disabled", ipv6: true, pod: ipv6Pod, dns: config.PodDNSDisabled, wantRemove: true},
-		// A pod without IPv4 gets no IPv4 capture address.
-		{name: "IPv6 only", ipv6: true, pod: ipv6OnlyPod, dns: config.PodDNSEnabled, assign: true},
+		// A pod without IPv4 gets the IPv6 capture address alone.
+		{name: "IPv6 only", ipv6: true, noIPv4: true, pod: ipv6OnlyPod, dns: config.PodDNSEnabled, assign: true, wantAdd: true},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
@@ -927,8 +959,10 @@ func TestKataDNSCaptureAddressRules(t *testing.T) {
 			}
 			assert.NoError(t, iptConfigurator.CreateInpodRules(scopes.CNIAgent, podOverrides))
 
-			switches, rules := ext.switches()
+			switches, _ := ext.switches()
 			assert.Equal(t, len(switches), 0)
+			rules := []string{ext.rulesOf("iptables-restore")}
+			v6Rules := ext.rulesOf("ip6tables-restore")
 			jumps := 2 * max(tt.taps, 1) // UDP and TCP from each tap
 			switch tt.want {
 			case "":
@@ -963,7 +997,26 @@ func TestKataDNSCaptureAddressRules(t *testing.T) {
 					assert.Equal(t, strings.Contains(rules[0], rule), want)
 				}
 			}
+			// The IPv6 queries jump to ChainKataDNS, which DNATs them to the IPv6 DNS capture
+			// address or lets them pass through, with the guest's and ztunnel's source ports
+			// split.
+			if tt.ipv6 && tt.dns == config.PodDNSEnabled {
+				assert.Equal(t, strings.Count(v6Rules, "-j "+ChainKataDNS), jumps)
+				assert.Equal(t, strings.Count(v6Rules, "-j DNAT --to-destination "+kataDNSProxyCaptureV6), 2*btoi(tt.wantV6Capture))
+				for rule, want := range map[string]bool{
+					"--to-source :1024-32767":                   true,
+					"--to-source :32768-65535":                  true,
+					"--dport 32768:65535 -j CT --zone 1":        true,
+					"--sport 53 -m connmark --mark 0x111/0xfff": true,
+				} {
+					assert.Equal(t, strings.Contains(v6Rules, rule), want)
+				}
+			}
 			assert.Equal(t, nlDeps.addDNSCaptureAddress, btoi(tt.wantAdd))
+			if tt.wantAdd {
+				// The address of each family of the pod.
+				assert.Equal(t, nlDeps.addedFamilies, [2]bool{!tt.noIPv4, tt.ipv6})
+			}
 			assert.Equal(t, nlDeps.delDNSCaptureAddress, btoi(tt.wantRemove))
 			if tt.wantAdd {
 				// Assigned before the rules use it.
@@ -986,25 +1039,46 @@ func TestKataDNSCaptureAddressRules(t *testing.T) {
 // to the DNS capture address when the pod has it, and otherwise back to 127.0.0.1 before the
 // address is removed.
 func TestSwitchKataDNS(t *testing.T) {
-	installedCapture := installedKataDNS(kataDNSProxyCapture)
+	installedCapture := savedKataDNS(kataDNSProxyCapture)
+	ipv6Pod := func(t *testing.T) { vpcCNIIPv6Pod(t, true) }
+	// A switch is a restore of ChainKataDNS with binary, DNATing to dnsProxy, or emptying it.
+	type dnsSwitch struct{ Binary, DNSProxy string }
 	cases := []struct {
 		name             string
 		pod              func(t *testing.T)
 		toCaptureAddress bool
-		assigned         bool
+		assigned         [2]bool
 		installed        string
-		wantSwitch       string
+		wantSwitches     []dnsSwitch
 		wantRemove       bool
 	}{
-		{name: "to the address", toCaptureAddress: true, assigned: true, wantSwitch: kataDNSProxyCapture},
-		{name: "to an address the pod does not have", toCaptureAddress: true},
-		{name: "back from the address", installed: installedCapture, wantSwitch: kataDNSProxyLoopback, wantRemove: true},
-		// A pod with IPv6 addresses goes back to passing its queries through.
 		{
-			name: "back from the address with IPv6", pod: func(t *testing.T) { vpcCNIIPv6Pod(t, true) },
-			installed: installedCapture, wantSwitch: "none", wantRemove: true,
+			name: "to the address", toCaptureAddress: true, assigned: [2]bool{true, false},
+			wantSwitches: []dnsSwitch{{"iptables-restore", kataDNSProxyCapture}},
 		},
-		{name: "back from 127.0.0.1", installed: installedKataDNS(kataDNSProxyLoopback), wantRemove: true},
+		{
+			name: "to the IPv6 address", toCaptureAddress: true, assigned: [2]bool{false, true},
+			wantSwitches: []dnsSwitch{{"ip6tables-restore", kataDNSProxyCaptureV6}},
+		},
+		{
+			name: "to both addresses", toCaptureAddress: true, assigned: [2]bool{true, true},
+			wantSwitches: []dnsSwitch{{"iptables-restore", kataDNSProxyCapture}, {"ip6tables-restore", kataDNSProxyCaptureV6}},
+		},
+		{name: "to an address the pod does not have", toCaptureAddress: true},
+		{
+			name: "back from the address", installed: installedCapture,
+			wantSwitches: []dnsSwitch{{"iptables-restore", kataDNSProxyLoopback}}, wantRemove: true,
+		},
+		// A pod with IPv6 addresses goes back to passing its queries through, in both families.
+		{
+			name: "back from the address with IPv6", pod: ipv6Pod, installed: installedCapture,
+			wantSwitches: []dnsSwitch{{"iptables-restore", ""}}, wantRemove: true,
+		},
+		{
+			name: "back from the IPv6 address", pod: ipv6Pod, installed: savedKataDNS(kataDNSProxyCaptureV6),
+			wantSwitches: []dnsSwitch{{"ip6tables-restore", ""}}, wantRemove: true,
+		},
+		{name: "back from 127.0.0.1", installed: savedKataDNS(kataDNSProxyLoopback), wantRemove: true},
 		// A pod that bypasses DNS capture has no address, and keeps bypassing it.
 		{name: "to the address when bypassed", toCaptureAddress: true, installed: ":" + ChainKataDNS + " - [0:0]\n"},
 		{name: "back when bypassed", installed: ":" + ChainKataDNS + " - [0:0]\n", wantRemove: true},
@@ -1016,36 +1090,37 @@ func TestSwitchKataDNS(t *testing.T) {
 				tt.pod(t)
 			}
 			ext := &natStub{DependenciesStub: &dep.DependenciesStub{}, nat: tt.installed}
-			nlDeps := &recordingNlDeps{ext: ext, hasDNSCaptureAddress: tt.assigned}
+			nlDeps := &recordingNlDeps{ext: ext, hasDNSCaptureAddress: tt.assigned[0], hasDNSCaptureAddressV6: tt.assigned[1]}
 			cfg := constructTestConfig()
+			cfg.EnableIPv6 = true
 			_, iptConfigurator, err := NewIptablesConfigurator(cfg, cfg, ext, ext, nlDeps)
 			assert.NoError(t, err)
 			assert.NoError(t, iptConfigurator.SwitchKataDNS(scopes.CNIAgent, tt.toCaptureAddress))
-			switch tt.wantSwitch {
-			case "":
-				assert.Equal(t, len(ext.restores), 0)
-			case "none":
-				assert.Equal(t, ext.restores, []string{"*nat\n:" + ChainKataDNS + " - [0:0]\nCOMMIT"})
-			default:
-				assert.Equal(t, ext.restores, []string{strings.Join([]string{
-					"*nat",
-					":ISTIO_KATA_DNS - [0:0]",
-					"-A ISTIO_KATA_DNS -p udp -j DNAT --to-destination " + tt.wantSwitch,
-					"-A ISTIO_KATA_DNS -p tcp -j DNAT --to-destination " + tt.wantSwitch,
-					"COMMIT",
-				}, "\n")})
+
+			var switches []dnsSwitch
+			for i, restore := range ext.restores {
+				lines := []string{"*nat", ":ISTIO_KATA_DNS - [0:0]"}
+				dnsProxy := ""
+				if _, rest, found := strings.Cut(restore, "--to-destination "); found {
+					dnsProxy, _, _ = strings.Cut(rest, "\n")
+					lines = append(lines, kataDNSRule("udp", dnsProxy), kataDNSRule("tcp", dnsProxy))
+				}
+				assert.Equal(t, restore, strings.Join(append(lines, "COMMIT"), "\n"))
+				switches = append(switches, dnsSwitch{ext.restoreBinaries[i], dnsProxy})
 			}
+			assert.Equal(t, switches, tt.wantSwitches)
 			assert.Equal(t, nlDeps.addDNSCaptureAddress, 0)
 			assert.Equal(t, nlDeps.delDNSCaptureAddress, btoi(tt.wantRemove))
-			// Switched to the address, the connections that pass through are expired after
-			// the DNAT is in place.
-			toAddress := tt.wantSwitch == kataDNSProxyCapture
+			// Switched to the addresses, the connections of their families that pass through
+			// are expired after the DNAT is in place.
+			toAddress := tt.toCaptureAddress && len(tt.wantSwitches) > 0
 			assert.Equal(t, nlDeps.expirePassThrough, btoi(toAddress))
 			if toAddress {
-				assert.Equal(t, nlDeps.restoresAtPassThrough, 1)
+				assert.Equal(t, nlDeps.passThroughFamilies, tt.assigned)
+				assert.Equal(t, nlDeps.restoresAtPassThrough, len(tt.wantSwitches))
 			}
 			if tt.wantRemove {
-				// Removed once no rule uses it.
+				// Removed once no rule uses them.
 				assert.Equal(t, nlDeps.restoresAtDel, len(ext.restores))
 			}
 		})
@@ -1054,7 +1129,7 @@ func TestSwitchKataDNS(t *testing.T) {
 
 func TestKataDNSCaptureAddressErrors(t *testing.T) {
 	failure := errors.New("netlink failure")
-	installedCapture := installedKataDNS(kataDNSProxyCapture)
+	installedCapture := savedKataDNS(kataDNSProxyCapture)
 	cases := []struct {
 		name   string
 		ext    natStub
@@ -1112,24 +1187,39 @@ func btoi(b bool) int {
 }
 
 func TestKataDNSCaptureAddress(t *testing.T) {
-	for range 2 {
-		assert.NoError(t, AddKataDNSCaptureAddress())
-	}
-	has, err := HasKataDNSCaptureAddress()
-	assert.NoError(t, err)
-	assert.Equal(t, has, true)
 	lo, err := netlink.LinkByName("lo")
 	assert.NoError(t, err)
-	addrs, err := netlink.AddrList(lo, unix.AF_INET)
-	assert.NoError(t, err)
-	assert.Equal(t, slices.Contains(slices.Map(addrs, func(a netlink.Addr) string { return a.IPNet.String() }), "169.254.7.53/32"), true)
+	for _, families := range [][2]bool{{true, false}, {false, true}, {true, true}} {
+		for range 2 {
+			assert.NoError(t, AddKataDNSCaptureAddresses(families[0], families[1]))
+		}
+		ipv4, ipv6, err := HasKataDNSCaptureAddresses()
+		assert.NoError(t, err)
+		assert.Equal(t, [2]bool{ipv4, ipv6}, families)
+		addrs, err := netlink.AddrList(lo, netlink.FAMILY_ALL)
+		assert.NoError(t, err)
+		for _, addr := range addrs {
+			switch addr.IPNet.String() {
+			case "169.254.7.53/32":
+				assert.Equal(t, families[0], true)
+			case "fd16:9254:7127:1337:ffff:ffff:ffff:53/128":
+				assert.Equal(t, families[1], true)
+				// Deprecated, so that it is never the source of other connections, without
+				// duplicate address detection or prefix route.
+				assert.Equal(t, addr.PreferedLft, 0)
+				assert.Equal(t, addr.Flags&unix.IFA_F_DEPRECATED != 0, true)
+				assert.Equal(t, addr.Flags&unix.IFA_F_NODAD != 0, true)
+				assert.Equal(t, addr.Flags&unix.IFA_F_NOPREFIXROUTE != 0, true)
+			}
+		}
 
-	for range 2 {
-		assert.NoError(t, DelKataDNSCaptureAddress())
+		for range 2 {
+			assert.NoError(t, DelKataDNSCaptureAddresses())
+		}
+		ipv4, ipv6, err = HasKataDNSCaptureAddresses()
+		assert.NoError(t, err)
+		assert.Equal(t, ipv4 || ipv6, false)
 	}
-	has, err = HasKataDNSCaptureAddress()
-	assert.NoError(t, err)
-	assert.Equal(t, has, false)
 }
 
 // TestKataDNSCaptureReply takes a Kata pod's DNS redirection through its life with the real
@@ -1156,7 +1246,7 @@ func TestKataDNSCaptureReply(t *testing.T) {
 	}
 	// Deleting the rules removes them all, and the DNS capture address.
 	t.Cleanup(func() {
-		has, err := HasKataDNSCaptureAddress()
+		has, _, err := HasKataDNSCaptureAddresses()
 		assert.NoError(t, err)
 		assert.Equal(t, has, false)
 		if saved := iptablesSave(t, "iptables-save"); strings.Contains(saved, "ISTIO") {
@@ -1176,11 +1266,17 @@ func TestKataDNSCaptureReply(t *testing.T) {
 
 	assert.NoError(t, iptConfigurator.CreateInpodRules(scopes.CNIAgent, podOverrides(true)))
 	assertRedirectedTo(kataDNSProxyLoopback)
-	has, err := HasKataDNSCaptureAddress()
+	has, _, err := HasKataDNSCaptureAddresses()
 	assert.NoError(t, err)
 	assert.Equal(t, has, true)
 	assert.NoError(t, iptConfigurator.SwitchKataDNS(scopes.CNIAgent, true))
 	assertRedirectedTo(kataDNSProxyCapture)
+	// TCP DNS reaches ztunnel's DNS proxy, not its outbound port.
+	stopOutbound := taggedTCPResponder(t, fmt.Sprintf("0.0.0.0:%d", config.ZtunnelOutboundPort), "outbound")
+	stopDNS := taggedTCPResponder(t, kataDNSProxyCapture, "dns")
+	assert.Equal(t, guestTCPQuery(t, guest, resolver), "dns")
+	stopOutbound()
+	stopDNS()
 
 	for _, tt := range []struct {
 		listen       string
@@ -1220,7 +1316,7 @@ func TestKataDNSCaptureReply(t *testing.T) {
 	assert.NoError(t, iptConfigurator.SwitchKataDNS(scopes.CNIAgent, false))
 	closeCaptureProxy()
 	assertRedirectedTo(kataDNSProxyLoopback)
-	has, err = HasKataDNSCaptureAddress()
+	has, _, err = HasKataDNSCaptureAddresses()
 	assert.NoError(t, err)
 	assert.Equal(t, has, false)
 	from, err = guestQuery(t, socket, resolver)
@@ -1651,7 +1747,7 @@ func TestKataDNSCaptureFromPassThrough(t *testing.T) {
 		addAddr(t, lo, "10.96.0.10/32")
 		guestAddr := &net.IPNet{IP: net.ParseIP("192.0.2.10"), Mask: net.CIDRMask(32, 32)}
 		assert.NoError(t, netlink.RouteAdd(&netlink.Route{LinkIndex: up0.Attrs().Index, Dst: guestAddr, Gw: net.ParseIP("10.244.0.5")}))
-		taggedDNSResponder(t, resolver, "resolver")
+		taggedDNSResponder(t, resolver, "resolver", false)
 	})
 
 	cfg := constructTestConfig()
@@ -1662,7 +1758,7 @@ func TestKataDNSCaptureFromPassThrough(t *testing.T) {
 	podOverrides := config.PodLevelOverrides{Kata: true, DNSProxy: config.PodDNSEnabled, AssignKataDNSCaptureAddress: true}
 	assert.NoError(t, iptConfigurator.CreateInpodRules(scopes.CNIAgent, podOverrides))
 	t.Cleanup(func() { assert.NoError(t, iptConfigurator.DeleteInpodRules(scopes.CNIAgent, podOverrides)) })
-	taggedDNSResponder(t, kataDNSProxyCapture, "ztunnel")
+	taggedDNSResponder(t, kataDNSProxyCapture, "ztunnel", true)
 
 	socket := guestSocket(t, guest)
 	assert.Equal(t, taggedDNSQuery(t, socket, resolver, "before"), "before from resolver")
@@ -1670,10 +1766,23 @@ func TestKataDNSCaptureFromPassThrough(t *testing.T) {
 	assert.Equal(t, taggedDNSQuery(t, socket, resolver, "after"), "after from ztunnel")
 }
 
-// taggedDNSResponder answers each query on listen, in the current netns, with the query and tag.
-func taggedDNSResponder(t *testing.T, listen, tag string) {
+// taggedDNSResponder answers each query on listen, in the current netns, with the query and
+// tag, from a socket with ztunnel's mark if ztunnel is true, and returns a function that stops it.
+func taggedDNSResponder(t *testing.T, listen, tag string, ztunnel bool) func() {
 	t.Helper()
-	conn, err := net.ListenPacket("udp", listen)
+	var listenConfig net.ListenConfig
+	if ztunnel {
+		listenConfig.Control = func(_, _ string, raw syscall.RawConn) error {
+			var markErr error
+			if err := raw.Control(func(fd uintptr) {
+				markErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, config.InpodMark)
+			}); err != nil {
+				return err
+			}
+			return markErr
+		}
+	}
+	conn, err := listenConfig.ListenPacket(context.Background(), "udp", listen)
 	assert.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	go func() {
@@ -1686,6 +1795,7 @@ func taggedDNSResponder(t *testing.T, listen, tag string) {
 			_, _ = conn.WriteTo([]byte(string(buf[:n])+" from "+tag), from)
 		}
 	}()
+	return func() { _ = conn.Close() }
 }
 
 // taggedDNSQuery sends query from conn to resolver, and returns the reply, which comes from
@@ -1704,4 +1814,106 @@ func taggedDNSQuery(t *testing.T, conn net.PacketConn, resolver, query string) s
 	}
 	assert.Equal(t, from.String(), resolver)
 	return string(buf[:n])
+}
+
+// taggedTCPResponder writes tag to each TCP connection it accepts on listen, in the current
+// netns, and returns a function that stops it.
+func taggedTCPResponder(t *testing.T, listen, tag string) func() {
+	t.Helper()
+	listener, err := net.Listen("tcp", listen)
+	assert.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte(tag))
+			_ = conn.Close()
+		}
+	}()
+	return func() { _ = listener.Close() }
+}
+
+// guestTCPQuery connects from the guest to resolver over TCP, and returns what the listener
+// that accepted the connection wrote.
+func guestTCPQuery(t *testing.T, guest netns.NsHandle, resolver string) string {
+	t.Helper()
+	var conn net.Conn
+	inNetns(t, guest, func() {
+		var err error
+		conn, err = net.DialTimeout("tcp", resolver, 2*time.Second)
+		assert.NoError(t, err)
+	})
+	defer conn.Close()
+	assert.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	reply, err := io.ReadAll(conn)
+	assert.NoError(t, err)
+	return string(reply)
+}
+
+// TestKataIPv6DNSCapture takes the IPv6 DNS of a pod with an IPv6 address through its life with
+// the real rules, while the guest keeps using its UDP socket: its queries pass through until
+// ztunnel acknowledges the pod, reach ztunnel's DNS proxy on the IPv6 DNS capture address then,
+// and pass through again for a ztunnel that does not serve it. ztunnel's DNS proxy replies
+// with sendto from the address, so conntrack reverses the DNAT and the guest gets the replies
+// from the resolver it asked. A proxy on the unspecified address replies from another source.
+func TestKataIPv6DNSCapture(t *testing.T) {
+	setup(t)
+	guest, resolvers := kataIPv6DNSPod(t)
+	resolver := resolvers[0]
+	cfg := constructTestConfig()
+	cfg.EnableIPv6 = true
+	deps := &dep.RealDependencies{}
+	_, iptConfigurator, err := NewIptablesConfigurator(cfg, cfg, deps, deps, RealNlDeps())
+	assert.NoError(t, err)
+	podOverrides := config.PodLevelOverrides{Kata: true, DNSProxy: config.PodDNSEnabled, AssignKataDNSCaptureAddress: true}
+	assert.NoError(t, iptConfigurator.CreateInpodRules(scopes.CNIAgent, podOverrides))
+	t.Cleanup(func() { assert.NoError(t, iptConfigurator.DeleteInpodRules(scopes.CNIAgent, podOverrides)) })
+
+	// The pod has no IPv4, and its IPv6 DNS capture address is never the source of its other
+	// connections, to a ULA destination such as a cluster's service addresses included.
+	ipv4, ipv6, err := HasKataDNSCaptureAddresses()
+	assert.NoError(t, err)
+	assert.Equal(t, [2]bool{ipv4, ipv6}, [2]bool{false, true})
+	routes, err := netlink.RouteGet(net.ParseIP("fd00:10::a"))
+	assert.NoError(t, err)
+	assert.Equal(t, routes[0].Src.String(), "2001:db8:1::5")
+
+	// TCP DNS reaches ztunnel's outbound port until the switch, and its DNS proxy after it.
+	taggedTCPResponder(t, fmt.Sprintf("[::]:%d", config.ZtunnelOutboundPort), "outbound")
+	taggedTCPResponder(t, kataDNSProxyCaptureV6, "dns")
+	assert.Equal(t, guestTCPQuery(t, guest, resolver), "outbound")
+
+	socket := guestDNSSocket(t, guest, 0)
+	assert.Equal(t, taggedDNSQuery(t, socket, resolver, "before"), "before")
+	stopZtunnel := taggedDNSResponder(t, kataDNSProxyCaptureV6, "ztunnel", true)
+	assert.NoError(t, iptConfigurator.SwitchKataDNS(scopes.CNIAgent, true))
+	assert.Equal(t, taggedDNSQuery(t, socket, resolver, "after"), "after from ztunnel")
+	assert.Equal(t, guestTCPQuery(t, guest, resolver), "dns")
+	// Rebuilding the rules, as the node agent does when it starts, finds them as they should
+	// be: with reconciliation off, a difference would fail to apply.
+	assert.NoError(t, iptConfigurator.CreateInpodRules(scopes.CNIAgent, config.PodLevelOverrides{Kata: true, DNSProxy: config.PodDNSEnabled}))
+	assert.Equal(t, taggedDNSQuery(t, socket, resolver, "rebuilt"), "rebuilt from ztunnel")
+
+	// A proxy on the unspecified address does not reply from the DNS capture address.
+	stopZtunnel()
+	stopWildcard := taggedDNSResponder(t, "[::]:15053", "ztunnel", true)
+	wildcard := guestDNSSocket(t, guest, 0)
+	to, err := net.ResolveUDPAddr("udp6", resolver)
+	assert.NoError(t, err)
+	_, err = wildcard.WriteTo([]byte("wildcard"), to)
+	assert.NoError(t, err)
+	assert.NoError(t, wildcard.SetReadDeadline(time.Now().Add(2*time.Second)))
+	if _, from, err := wildcard.ReadFrom(make([]byte, 512)); err == nil && from.String() == resolver {
+		t.Fatal("a proxy on the unspecified address replied from the resolver: the test no longer reproduces the failure")
+	}
+	stopWildcard()
+
+	assert.NoError(t, iptConfigurator.SwitchKataDNS(scopes.CNIAgent, false))
+	assert.Equal(t, taggedDNSQuery(t, socket, resolver, "back"), "back")
+	ipv4, ipv6, err = HasKataDNSCaptureAddresses()
+	assert.NoError(t, err)
+	assert.Equal(t, ipv4 || ipv6, false)
 }

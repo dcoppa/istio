@@ -95,6 +95,7 @@ const (
 	DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_NONE          DnsCaptureAddresses = 0
 	DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV4          DnsCaptureAddresses = 1
 	DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV4_AND_IPV6 DnsCaptureAddresses = 2
+	DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV6          DnsCaptureAddresses = 3
 )
 
 // Enum value maps for DnsCaptureAddresses.
@@ -103,11 +104,13 @@ var (
 		0: "DNS_CAPTURE_ADDRESSES_NONE",
 		1: "DNS_CAPTURE_ADDRESSES_IPV4",
 		2: "DNS_CAPTURE_ADDRESSES_IPV4_AND_IPV6",
+		3: "DNS_CAPTURE_ADDRESSES_IPV6",
 	}
 	DnsCaptureAddresses_value = map[string]int32{
 		"DNS_CAPTURE_ADDRESSES_NONE":          0,
 		"DNS_CAPTURE_ADDRESSES_IPV4":          1,
 		"DNS_CAPTURE_ADDRESSES_IPV4_AND_IPV6": 2,
+		"DNS_CAPTURE_ADDRESSES_IPV6":          3,
 	}
 )
 
@@ -709,11 +712,12 @@ const file_zdsapi_zds_proto_rawDesc = "" +
 	"\apayload*\x1f\n" +
 	"\aVersion\x12\f\n" +
 	"\bNOT_USED\x10\x00\x12\x06\n" +
-	"\x02V1\x10\x01*~\n" +
+	"\x02V1\x10\x01*\x9e\x01\n" +
 	"\x13DnsCaptureAddresses\x12\x1e\n" +
 	"\x1aDNS_CAPTURE_ADDRESSES_NONE\x10\x00\x12\x1e\n" +
 	"\x1aDNS_CAPTURE_ADDRESSES_IPV4\x10\x01\x12'\n" +
-	"#DNS_CAPTURE_ADDRESSES_IPV4_AND_IPV6\x10\x02B\fZ\n" +
+	"#DNS_CAPTURE_ADDRESSES_IPV4_AND_IPV6\x10\x02\x12\x1e\n" +
+	"\x1aDNS_CAPTURE_ADDRESSES_IPV6\x10\x03B\fZ\n" +
 	"pkg/zdsapib\x06proto3"
 
 var (

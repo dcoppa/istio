@@ -23,11 +23,11 @@ type NetlinkDependencies interface {
 	DelLoopbackRoutes(cfg *config.AmbientConfig) error
 	AddKataHairpinIPRule() error
 	DelKataHairpinIPRule() error
-	AddKataDNSCaptureAddress() error
-	DelKataDNSCaptureAddress() error
-	HasKataDNSCaptureAddress() (bool, error)
+	AddKataDNSCaptureAddresses(ipv4, ipv6 bool) error
+	DelKataDNSCaptureAddresses() error
+	HasKataDNSCaptureAddresses() (ipv4, ipv6 bool, err error)
 	ExpireKataGuestDNSConnections() error
-	ExpireKataPassThroughDNSConnections() error
+	ExpireKataPassThroughDNSConnections(ipv4, ipv6 bool) error
 }
 
 func RealNlDeps() NetlinkDependencies {
@@ -60,24 +60,24 @@ func (r *realDeps) DelKataHairpinIPRule() error {
 	return DelKataHairpinIPRule()
 }
 
-func (r *realDeps) AddKataDNSCaptureAddress() error {
-	return AddKataDNSCaptureAddress()
+func (r *realDeps) AddKataDNSCaptureAddresses(ipv4, ipv6 bool) error {
+	return AddKataDNSCaptureAddresses(ipv4, ipv6)
 }
 
-func (r *realDeps) DelKataDNSCaptureAddress() error {
-	return DelKataDNSCaptureAddress()
+func (r *realDeps) DelKataDNSCaptureAddresses() error {
+	return DelKataDNSCaptureAddresses()
 }
 
-func (r *realDeps) HasKataDNSCaptureAddress() (bool, error) {
-	return HasKataDNSCaptureAddress()
+func (r *realDeps) HasKataDNSCaptureAddresses() (bool, bool, error) {
+	return HasKataDNSCaptureAddresses()
 }
 
 func (r *realDeps) ExpireKataGuestDNSConnections() error {
 	return ExpireKataGuestDNSConnections()
 }
 
-func (r *realDeps) ExpireKataPassThroughDNSConnections() error {
-	return ExpireKataPassThroughDNSConnections()
+func (r *realDeps) ExpireKataPassThroughDNSConnections(ipv4, ipv6 bool) error {
+	return ExpireKataPassThroughDNSConnections(ipv4, ipv6)
 }
 
 type emptyDeps struct{}
@@ -110,22 +110,22 @@ func (r *emptyDeps) DelKataHairpinIPRule() error {
 	return nil
 }
 
-func (r *emptyDeps) AddKataDNSCaptureAddress() error {
+func (r *emptyDeps) AddKataDNSCaptureAddresses(_, _ bool) error {
 	return nil
 }
 
-func (r *emptyDeps) DelKataDNSCaptureAddress() error {
+func (r *emptyDeps) DelKataDNSCaptureAddresses() error {
 	return nil
 }
 
-func (r *emptyDeps) HasKataDNSCaptureAddress() (bool, error) {
-	return false, nil
+func (r *emptyDeps) HasKataDNSCaptureAddresses() (bool, bool, error) {
+	return false, false, nil
 }
 
 func (r *emptyDeps) ExpireKataGuestDNSConnections() error {
 	return nil
 }
 
-func (r *emptyDeps) ExpireKataPassThroughDNSConnections() error {
+func (r *emptyDeps) ExpireKataPassThroughDNSConnections(_, _ bool) error {
 	return nil
 }

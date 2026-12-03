@@ -249,19 +249,24 @@ func newZtunnelServer(addr string, pods PodNetnsCache, keepaliveInterval time.Du
 
 // dnsCaptureAddresses returns the DNS capture addresses assigned in the pod network namespace.
 func dnsCaptureAddresses(netns Netns) (zdsapi.DnsCaptureAddresses, error) {
-	var assigned bool
+	var ipv4, ipv6 bool
 	err := NetnsDo(netns, func() error {
 		var err error
-		assigned, err = iptables.HasKataDNSCaptureAddress()
+		ipv4, ipv6, err = iptables.HasKataDNSCaptureAddresses()
 		return err
 	})
-	if err != nil {
+	switch {
+	case err != nil:
 		return zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_NONE, err
-	}
-	if assigned {
+	case ipv4 && ipv6:
+		return zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV4_AND_IPV6, nil
+	case ipv4:
 		return zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV4, nil
+	case ipv6:
+		return zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV6, nil
+	default:
+		return zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_NONE, nil
 	}
-	return zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_NONE, nil
 }
 
 func (z *ztunnelServer) PodAdded(ctx context.Context, target ZtunnelTarget, pod *v1.Pod, netns Netns) error {

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 
@@ -119,43 +120,62 @@ func kataHairpinIPRule() *netlink.Rule {
 	return rule
 }
 
-// AddKataDNSCaptureAddress assigns the IPv4 DNS capture address to lo, for ztunnel's DNS
-// proxy to listen on. DNS queries from the guest are DNATed to it, and ztunnel's replies
-// leave from it, which lets conntrack reverse the DNAT.
-func AddKataDNSCaptureAddress() error {
+// AddKataDNSCaptureAddresses assigns the DNS capture addresses of the given families to lo,
+// for ztunnel's DNS proxy to listen on. DNS queries from the guest are DNATed to them, and
+// ztunnel's replies leave from them, which lets conntrack reverse the DNAT.
+func AddKataDNSCaptureAddresses(ipv4, ipv6 bool) error {
 	lo, err := netlink.LinkByName("lo")
 	if err != nil {
 		return err
 	}
-	err = netlink.AddrAdd(lo, kataDNSCaptureAddress())
-	if errors.Is(err, unix.EEXIST) {
-		return nil
+	for _, capture := range []struct {
+		assign bool
+		ip     netip.Addr
+	}{{ipv4, cniconfig.DNSCaptureIPv4}, {ipv6, cniconfig.DNSCaptureIPv6}} {
+		if !capture.assign {
+			continue
+		}
+		if err := netlink.AddrAdd(lo, kataDNSCaptureAddress(capture.ip)); err != nil && !errors.Is(err, unix.EEXIST) {
+			return err
+		}
 	}
-	return err
+	return nil
 }
 
-// DelKataDNSCaptureAddress removes the address assigned by AddKataDNSCaptureAddress. It is
-// called for every Kata pod, so an absent address is not an error. The connections DNATed to
-// the address are expired first: their packets would otherwise keep going to it, as a guest
+// DelKataDNSCaptureAddresses removes the addresses assigned by AddKataDNSCaptureAddresses. It
+// is called for every Kata pod, so absent addresses are not an error. The connections DNATed
+// to an address are expired first: their packets would otherwise keep going to it, as a guest
 // keeps using the same UDP socket for its DNS queries.
-func DelKataDNSCaptureAddress() error {
-	assigned, err := HasKataDNSCaptureAddress()
-	if err != nil || !assigned {
+func DelKataDNSCaptureAddresses() error {
+	ipv4, ipv6, err := HasKataDNSCaptureAddresses()
+	if err != nil || !ipv4 && !ipv6 {
 		return err
-	}
-	filter := &netlink.ConntrackFilter{}
-	if err := filter.AddIP(netlink.ConntrackReplySrcIP, cniconfig.DNSCaptureIPv4.AsSlice()); err != nil {
-		return err
-	}
-	// Removing the address goes ahead without it: the connections expire on their own.
-	if _, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, filter); err != nil {
-		log.Warnf("failed to expire the connections to the DNS capture address: %v", err)
 	}
 	lo, err := netlink.LinkByName("lo")
 	if err != nil {
 		return err
 	}
-	return netlink.AddrDel(lo, kataDNSCaptureAddress())
+	for _, capture := range []struct {
+		assigned bool
+		ip       netip.Addr
+		family   netlink.InetFamily
+	}{{ipv4, cniconfig.DNSCaptureIPv4, unix.AF_INET}, {ipv6, cniconfig.DNSCaptureIPv6, unix.AF_INET6}} {
+		if !capture.assigned {
+			continue
+		}
+		filter := &netlink.ConntrackFilter{}
+		if err := filter.AddIP(netlink.ConntrackReplySrcIP, capture.ip.AsSlice()); err != nil {
+			return err
+		}
+		// Removing the address goes ahead without it: the connections expire on their own.
+		if _, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, capture.family, filter); err != nil {
+			log.Warnf("failed to expire the connections to the DNS capture address %v: %v", capture.ip, err)
+		}
+		if err := netlink.AddrDel(lo, kataDNSCaptureAddress(capture.ip)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ExpireKataGuestDNSConnections expires the guest's UDP DNS connections, those of conntrack
@@ -189,34 +209,58 @@ func (kataPassThroughDNS) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool {
 		flow.Reverse.SrcIP.Equal(flow.Forward.DstIP)
 }
 
-// ExpireKataPassThroughDNSConnections expires the guest's IPv4 UDP DNS connections that pass
-// through to the resolvers, once its DNS queries are DNATed to the DNS capture address, so
-// that its next queries are DNATed too.
-func ExpireKataPassThroughDNSConnections() error {
-	_, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, kataPassThroughDNS{})
-	return err
-}
-
-// HasKataDNSCaptureAddress reports whether lo has the IPv4 DNS capture address.
-func HasKataDNSCaptureAddress() (bool, error) {
-	lo, err := netlink.LinkByName("lo")
-	if err != nil {
-		return false, err
-	}
-	addrs, err := netlink.AddrList(lo, unix.AF_INET)
-	if err != nil {
-		return false, err
-	}
-	for _, addr := range addrs {
-		if addr.IP.Equal(cniconfig.DNSCaptureIPv4.AsSlice()) {
-			return true, nil
+// ExpireKataPassThroughDNSConnections expires the guest's UDP DNS connections of the given
+// families that pass through to the resolvers, once its DNS queries are DNATed to the DNS
+// capture addresses, so that its next queries are DNATed too.
+func ExpireKataPassThroughDNSConnections(ipv4, ipv6 bool) error {
+	for _, family := range []struct {
+		expire bool
+		family netlink.InetFamily
+	}{{ipv4, unix.AF_INET}, {ipv6, unix.AF_INET6}} {
+		if !family.expire {
+			continue
+		}
+		if _, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, family.family, kataPassThroughDNS{}); err != nil {
+			return err
 		}
 	}
-	return false, nil
+	return nil
 }
 
-func kataDNSCaptureAddress() *netlink.Addr {
-	return &netlink.Addr{IPNet: &net.IPNet{IP: cniconfig.DNSCaptureIPv4.AsSlice(), Mask: net.CIDRMask(32, 32)}}
+// HasKataDNSCaptureAddresses reports whether lo has the IPv4 and the IPv6 DNS capture addresses.
+func HasKataDNSCaptureAddresses() (ipv4, ipv6 bool, err error) {
+	lo, err := netlink.LinkByName("lo")
+	if err != nil {
+		return false, false, err
+	}
+	addrs, err := netlink.AddrList(lo, netlink.FAMILY_ALL)
+	if err != nil {
+		return false, false, err
+	}
+	for _, addr := range addrs {
+		ip, ok := netip.AddrFromSlice(addr.IP)
+		if !ok {
+			continue
+		}
+		ipv4 = ipv4 || ip.Unmap() == cniconfig.DNSCaptureIPv4
+		ipv6 = ipv6 || ip == cniconfig.DNSCaptureIPv6
+	}
+	return ipv4, ipv6, nil
+}
+
+// kataDNSCaptureAddress is the DNS capture address ip, as it is assigned to lo. The IPv6
+// address is deprecated, so that it is never the source address of other connections while
+// the pod has an IPv6 address of its own, and it has no prefix route.
+func kataDNSCaptureAddress(ip netip.Addr) *netlink.Addr {
+	if ip.Is4() {
+		return &netlink.Addr{IPNet: &net.IPNet{IP: ip.AsSlice(), Mask: net.CIDRMask(32, 32)}}
+	}
+	return &netlink.Addr{
+		IPNet:       &net.IPNet{IP: ip.AsSlice(), Mask: net.CIDRMask(128, 128)},
+		Flags:       unix.IFA_F_NODAD | unix.IFA_F_NOPREFIXROUTE,
+		PreferedLft: 0,
+		ValidLft:    int(^uint32(0)), // forever
+	}
 }
 
 func AddLoopbackRoutes(cfg *cniconfig.AmbientConfig) error {

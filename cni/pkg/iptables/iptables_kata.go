@@ -30,6 +30,7 @@ import (
 	"istio.io/istio/pkg/util/sets"
 	"istio.io/istio/tools/istio-iptables/pkg/builder"
 	iptablesconstants "istio.io/istio/tools/istio-iptables/pkg/constants"
+	dep "istio.io/istio/tools/istio-iptables/pkg/dependencies"
 )
 
 type kataInpodConfig struct {
@@ -44,9 +45,10 @@ type kataInpodConfig struct {
 	podInterfaceV6 string
 	podIPv6        []netip.Addr
 
-	// dnsCaptureAddress is true when DNS queries from the guest are DNATed to the DNS
-	// capture address rather than to 127.0.0.1.
-	dnsCaptureAddress bool
+	// dnsCaptureAddress and dnsCaptureAddressV6 are true when the guest's DNS queries of
+	// each family are DNATed to the DNS capture address of the family.
+	dnsCaptureAddress   bool
+	dnsCaptureAddressV6 bool
 	// dnsBypass is true when DNS capture is bypassed for the pod: DNS queries from the
 	// guest jump to an empty ChainKataDNS, which records the decision, and go on to the
 	// resolvers the guest asks.
@@ -63,8 +65,9 @@ const (
 )
 
 var (
-	kataDNSProxyLoopback = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), config.DNSCapturePort).String()
-	kataDNSProxyCapture  = netip.AddrPortFrom(config.DNSCaptureIPv4, config.DNSCapturePort).String()
+	kataDNSProxyLoopback  = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), config.DNSCapturePort).String()
+	kataDNSProxyCapture   = netip.AddrPortFrom(config.DNSCaptureIPv4, config.DNSCapturePort).String()
+	kataDNSProxyCaptureV6 = netip.AddrPortFrom(config.DNSCaptureIPv6, config.DNSCapturePort).String()
 )
 
 // createInpodRulesKata is the kata-mode counterpart to
@@ -125,10 +128,11 @@ func (cfg *IptablesConfigurator) createInpodRulesKata(log *istiolog.Scope, podOv
 	// replaced by one that does not serve the address, after a rollback or with ztunnel's DNS
 	// proxy disabled, gets no DNS answers until it is added to the mesh again, or restarted.
 	if redirectDNS {
-		installed, dnsProxy, err := cfg.installedKataDNS(log)
+		nat, err := cfg.savedNat(log, &cfg.iptV)
 		if err != nil {
 			return fmt.Errorf("failed to read the DNS redirection: %v", err)
 		}
+		installed, dnsProxy := installedKataDNS(nat)
 		kataCfg.dnsCaptureAddress = dnsProxy == kataDNSProxyCapture
 		// A ztunnel whose DNS proxy is disabled serves neither address. A pod that is not
 		// redirected yet bypasses DNS capture, and keeps bypassing it when the rules are
@@ -160,9 +164,10 @@ func (cfg *IptablesConfigurator) createInpodRulesKata(log *istiolog.Scope, podOv
 		}
 	}
 
-	if redirectDNS && kataCfg.ipv4 && podOverrides.AssignKataDNSCaptureAddress {
-		if err := kataConfigurator.nlDeps.AddKataDNSCaptureAddress(); err != nil {
-			return fmt.Errorf("failed to assign the DNS capture address: %v", err)
+	// The DNS capture address of each family of the pod is assigned before the rules DNAT to it.
+	if redirectDNS && podOverrides.AssignKataDNSCaptureAddress && (kataCfg.ipv4 || kataCfg.ipv6) {
+		if err := kataConfigurator.nlDeps.AddKataDNSCaptureAddresses(kataCfg.ipv4, kataCfg.ipv6); err != nil {
+			return fmt.Errorf("failed to assign the DNS capture addresses: %v", err)
 		}
 	}
 
@@ -170,11 +175,13 @@ func (cfg *IptablesConfigurator) createInpodRulesKata(log *istiolog.Scope, podOv
 	// DNS queries, and their unmapped source ports, which ztunnel's may then share.
 	portsSplit := false
 	if redirectDNS && kataCfg.ipv6 {
-		saved, err := kataConfigurator.ext.Run(log, true, iptablesconstants.IPTablesSave, &kataConfigurator.ipt6V, nil, "-t", "nat")
+		nat, err := kataConfigurator.savedNat(log, &kataConfigurator.ipt6V)
 		if err != nil {
 			return fmt.Errorf("failed to read the DNS rules: %v", err)
 		}
-		portsSplit = strings.Contains(saved.String(), "--to-source :"+kataZtunnelDNSPorts)
+		portsSplit = strings.Contains(nat, "--to-source :"+kataZtunnelDNSPorts)
+		_, dnsProxy := installedKataDNS(nat)
+		kataCfg.dnsCaptureAddressV6 = dnsProxy == kataDNSProxyCaptureV6
 	}
 
 	b := kataConfigurator.appendInpodRulesKata(podOverrides, redirectDNS, kataCfg)
@@ -202,85 +209,107 @@ func (cfg *IptablesConfigurator) createInpodRulesKata(log *istiolog.Scope, podOv
 		}
 	}
 	if !redirectDNS {
-		if err := kataConfigurator.nlDeps.DelKataDNSCaptureAddress(); err != nil {
-			return fmt.Errorf("failed to remove the DNS capture address: %v", err)
+		if err := kataConfigurator.nlDeps.DelKataDNSCaptureAddresses(); err != nil {
+			return fmt.Errorf("failed to remove the DNS capture addresses: %v", err)
 		}
 	}
 	return nil
 }
 
 // SwitchKataDNS redirects the DNS queries of a Kata pod once the ztunnel the pod was sent to
-// has acknowledged it, and so serves it: to the DNS capture address when that ztunnel serves
-// the address, and otherwise to 127.0.0.1, or through to the resolvers the guest asks for a
-// pod with IPv6 addresses, before the address is removed. It runs inside the pod netns, and
-// leaves a pod whose DNS is not redirected alone.
+// has acknowledged it, and so serves it: to the DNS capture addresses when that ztunnel serves
+// them, and otherwise to 127.0.0.1, or through to the resolvers the guest asks for a pod with
+// IPv6 addresses and for IPv6, before the addresses are removed. It runs inside the pod netns,
+// and leaves a pod whose DNS is not redirected alone.
 func (cfg *IptablesConfigurator) SwitchKataDNS(log *istiolog.Scope, toCaptureAddress bool) error {
 	if toCaptureAddress {
-		assigned, err := cfg.nlDeps.HasKataDNSCaptureAddress()
+		ipv4, ipv6, err := cfg.nlDeps.HasKataDNSCaptureAddresses()
 		if err != nil {
-			return fmt.Errorf("failed to look up the DNS capture address: %v", err)
+			return fmt.Errorf("failed to look up the DNS capture addresses: %v", err)
 		}
-		if !assigned {
-			return nil
+		if ipv4 {
+			if err := cfg.redirectKataDNS(log, &cfg.iptV, kataDNSProxyCapture); err != nil {
+				return err
+			}
 		}
-		if err := cfg.redirectKataDNS(log, kataDNSProxyCapture); err != nil {
-			return err
+		if ipv6 {
+			if err := cfg.redirectKataDNS(log, &cfg.ipt6V, kataDNSProxyCaptureV6); err != nil {
+				return err
+			}
 		}
 		// The connections that pass through keep going to the resolvers, as long as the
 		// guest keeps using their sockets, until they expire.
-		if err := cfg.nlDeps.ExpireKataPassThroughDNSConnections(); err != nil {
-			return fmt.Errorf("failed to expire the DNS connections that pass through: %v", err)
+		if ipv4 || ipv6 {
+			if err := cfg.nlDeps.ExpireKataPassThroughDNSConnections(ipv4, ipv6); err != nil {
+				return fmt.Errorf("failed to expire the DNS connections that pass through: %v", err)
+			}
 		}
 		return nil
 	}
-	_, dnsProxy, err := cfg.installedKataDNS(log)
-	if err != nil {
-		return fmt.Errorf("failed to read the DNS redirection: %v", err)
-	}
-	// The address is removed once no rule DNATs to it, so that the queries are never
+	// The addresses are removed once no rule DNATs to them, so that the queries are never
 	// routed out of the pod to an address that is no longer local.
-	if dnsProxy == kataDNSProxyCapture {
-		fallback := kataDNSProxyLoopback
-		if _, podIPv6 := discoverPodIPs(); len(podIPv6) > 0 {
-			fallback = ""
+	_, podIPv6 := discoverPodIPs()
+	families := []struct {
+		iptVer            *dep.IptablesVersion
+		capture, fallback string
+	}{{&cfg.iptV, kataDNSProxyCapture, kataDNSProxyLoopback}}
+	if len(podIPv6) > 0 {
+		families[0].fallback = ""
+		families = append(families, struct {
+			iptVer            *dep.IptablesVersion
+			capture, fallback string
+		}{&cfg.ipt6V, kataDNSProxyCaptureV6, ""})
+	}
+	for _, family := range families {
+		nat, err := cfg.savedNat(log, family.iptVer)
+		if err != nil {
+			return fmt.Errorf("failed to read the DNS redirection: %v", err)
 		}
-		if err := cfg.redirectKataDNS(log, fallback); err != nil {
+		if _, dnsProxy := installedKataDNS(nat); dnsProxy != family.capture {
+			continue
+		}
+		if err := cfg.redirectKataDNS(log, family.iptVer, family.fallback); err != nil {
 			return fmt.Errorf("failed to redirect DNS away from the DNS capture address: %v", err)
 		}
 	}
-	if err := cfg.nlDeps.DelKataDNSCaptureAddress(); err != nil {
-		return fmt.Errorf("failed to remove the DNS capture address: %v", err)
+	if err := cfg.nlDeps.DelKataDNSCaptureAddresses(); err != nil {
+		return fmt.Errorf("failed to remove the DNS capture addresses: %v", err)
 	}
 	return nil
 }
 
-// redirectKataDNS replaces the DNAT target of ChainKataDNS in one iptables-restore, and
-// empties the chain for no dnsProxy: declaring an existing chain flushes it, even with
+// redirectKataDNS replaces the DNAT target of ChainKataDNS of iptVer in one iptables-restore,
+// and empties the chain for no dnsProxy: declaring an existing chain flushes it, even with
 // --noflush.
-func (cfg *IptablesConfigurator) redirectKataDNS(log *istiolog.Scope, dnsProxy string) error {
+func (cfg *IptablesConfigurator) redirectKataDNS(log *istiolog.Scope, iptVer *dep.IptablesVersion, dnsProxy string) error {
 	lines := []string{"*nat", ":" + ChainKataDNS + " - [0:0]"}
 	if dnsProxy != "" {
 		lines = append(lines, kataDNSRule("udp", dnsProxy), kataDNSRule("tcp", dnsProxy))
 	}
 	data := strings.Join(append(lines, "COMMIT", ""), "\n")
-	return cfg.executeIptablesRestoreCommand(log, data, &cfg.iptV)
+	return cfg.executeIptablesRestoreCommand(log, data, iptVer)
 }
 
-// installedKataDNS reports whether ChainKataDNS exists, and the DNS proxy it DNATs to: the
-// DNS capture address, 127.0.0.1, or none when DNS capture is bypassed.
-func (cfg *IptablesConfigurator) installedKataDNS(log *istiolog.Scope) (installed bool, dnsProxy string, err error) {
-	saved, err := cfg.ext.Run(log, true, iptablesconstants.IPTablesSave, &cfg.iptV, nil, "-t", "nat")
+// savedNat returns the nat table of iptVer, as iptables-save prints it.
+func (cfg *IptablesConfigurator) savedNat(log *istiolog.Scope, iptVer *dep.IptablesVersion) (string, error) {
+	saved, err := cfg.ext.Run(log, true, iptablesconstants.IPTablesSave, iptVer, nil, "-t", "nat")
 	if err != nil {
-		return false, "", err
+		return "", err
 	}
-	nat := saved.String()
+	return saved.String(), nil
+}
+
+// installedKataDNS reports whether ChainKataDNS exists in the saved nat table, and the DNS
+// proxy it DNATs to: a DNS capture address, 127.0.0.1, or none when the DNS queries pass
+// through.
+func installedKataDNS(nat string) (installed bool, dnsProxy string) {
 	installed = strings.Contains(nat, ":"+ChainKataDNS+" ")
-	for _, dnsProxy := range []string{kataDNSProxyCapture, kataDNSProxyLoopback} {
+	for _, dnsProxy := range []string{kataDNSProxyCapture, kataDNSProxyCaptureV6, kataDNSProxyLoopback} {
 		if strings.Contains(nat, kataDNSRule("udp", dnsProxy)) {
-			return installed, dnsProxy, nil
+			return installed, dnsProxy
 		}
 	}
-	return installed, "", nil
+	return installed, ""
 }
 
 // kataDNSRule is a rule of ChainKataDNS, as iptables-save prints it.
@@ -558,7 +587,22 @@ func (cfg *IptablesConfigurator) appendInpodRulesKataV6(
 		"-j", "MARK",
 		"--set-xmark", inpodTproxyMark,
 	)
-	// Redirect VM-originated TCP traffic to ztunnel's outbound port.
+	if redirectDNS {
+		// VM-originated TCP and UDP DNS: DNAT to ztunnel's DNS proxy on the IPv6 DNS capture
+		// address, which ztunnel's replies leave from. Until then, ChainKataDNS is empty and
+		// the queries pass through: IPv6 has no counterpart of the 127.0.0.1 redirection.
+		for _, tap := range kataCfg.taps {
+			b.AppendRuleV6(ChainInpodPrerouting, "nat", "-i", tap, "-p", "udp", "-m", "udp", "--dport", "53", "-j", ChainKataDNS)
+			b.AppendRuleV6(ChainInpodPrerouting, "nat", "-i", tap, "-p", "tcp", "--dport", "53", "-j", ChainKataDNS)
+		}
+		if kataCfg.dnsCaptureAddressV6 {
+			for _, protocol := range []string{"udp", "tcp"} {
+				b.AppendRuleV6(ChainKataDNS, "nat", "-p", protocol, "-j", "DNAT", "--to-destination", kataDNSProxyCaptureV6)
+			}
+		}
+	}
+	// Redirect VM-originated TCP traffic to ztunnel's outbound port. Port 53 traffic is handled
+	// by the earlier DNS rules once DNS is captured.
 	for _, tap := range kataCfg.taps {
 		b.AppendRuleV6(ChainInpodPrerouting, "nat",
 			"-i", tap,
@@ -824,7 +868,8 @@ func discoverPodIPs() ([]netip.Addr, []netip.Addr) {
 					continue
 				}
 				addr = addr.Unmap()
-				if !addr.IsValid() || addr.IsLoopback() || addr.IsLinkLocalUnicast() {
+				// The IPv6 DNS capture address is on lo too, but it is not the pod's.
+				if !addr.IsValid() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr == config.DNSCaptureIPv6 {
 					continue
 				}
 				if family == unix.AF_INET {
