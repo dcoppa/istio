@@ -158,6 +158,45 @@ func DelKataDNSCaptureAddress() error {
 	return netlink.AddrDel(lo, kataDNSCaptureAddress())
 }
 
+// ExpireKataGuestDNSConnections expires the guest's UDP DNS connections, those of conntrack
+// zone 0, so that its next queries get new source ports, from the guest's range, when the
+// rules split the source ports of the DNS queries that leave a Kata pod.
+func ExpireKataGuestDNSConnections() error {
+	filter := &netlink.ConntrackFilter{}
+	if err := filter.AddProtocol(unix.IPPROTO_UDP); err != nil {
+		return err
+	}
+	if err := filter.AddPort(netlink.ConntrackOrigDstPort, 53); err != nil {
+		return err
+	}
+	if err := filter.AddZone(0); err != nil {
+		return err
+	}
+	for _, family := range []netlink.InetFamily{unix.AF_INET, unix.AF_INET6} {
+		if _, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, family, filter); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// kataPassThroughDNS matches the guest's UDP DNS connections, those of conntrack zone 0, that
+// pass through to the resolvers they were sent to: their queries are not DNATed.
+type kataPassThroughDNS struct{}
+
+func (kataPassThroughDNS) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool {
+	return flow.Zone == 0 && flow.Forward.Protocol == unix.IPPROTO_UDP && flow.Forward.DstPort == 53 &&
+		flow.Reverse.SrcIP.Equal(flow.Forward.DstIP)
+}
+
+// ExpireKataPassThroughDNSConnections expires the guest's IPv4 UDP DNS connections that pass
+// through to the resolvers, once its DNS queries are DNATed to the DNS capture address, so
+// that its next queries are DNATed too.
+func ExpireKataPassThroughDNSConnections() error {
+	_, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, kataPassThroughDNS{})
+	return err
+}
+
 // HasKataDNSCaptureAddress reports whether lo has the IPv4 DNS capture address.
 func HasKataDNSCaptureAddress() (bool, error) {
 	lo, err := netlink.LinkByName("lo")

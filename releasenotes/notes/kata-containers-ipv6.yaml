@@ -10,10 +10,12 @@ issue: []
 # release notes.
 releaseNotes:
 - |
-    **Added** IPv6 and dual-stack support to the experimental Kata Containers mode of Istio CNI.
-    The Kata runtime's `l3forwarding` internetworking mode must support IPv6. DNS capture is
-    disabled for Kata pods with IPv6 addresses, dual-stack ones included. Outbound traffic is
-    captured on every Kata tap interface, including the guest's IPv4 egress through the AWS VPC
-    CNI's second interface in IPv6 mode. Interfaces added to the pod after Istio CNI runs, for
-    example by a later Multus delegate, are not covered: the guest's traffic through their Kata
-    tap interfaces is not captured as outbound traffic.
+    **Added** IPv6 and dual-stack support to the experimental Kata Containers mode of Istio CNI. The
+    Kata runtime's `l3forwarding` internetworking mode must support IPv6. For Kata pods with IPv6
+    addresses, DNS capture covers the guest's IPv4 DNS queries through the DNS capture address only;
+    until then, and for its IPv6 queries, the queries pass through to the guest's resolvers, with
+    their UDP source ports mapped to 1024-32767, and those of ztunnel's own queries to 32768-65535,
+    to tell their replies apart. Outbound traffic is captured on every Kata tap interface, including
+    the guest's IPv4 egress through the AWS VPC CNI's second interface in IPv6 mode. Interfaces
+    added to the pod after Istio CNI runs, for example by a later Multus delegate, are not covered:
+    the guest's traffic through their Kata tap interfaces is not captured as outbound traffic.

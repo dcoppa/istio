@@ -262,6 +262,14 @@ func (r *fakeIptablesDeps) HasKataDNSCaptureAddress() (bool, error) {
 	return false, nil
 }
 
+func (r *fakeIptablesDeps) ExpireKataGuestDNSConnections() error {
+	return nil
+}
+
+func (r *fakeIptablesDeps) ExpireKataPassThroughDNSConnections() error {
+	return nil
+}
+
 type fakePodNetnsFinder struct {
 	inodes map[types.UID]uint64
 	opened []*fakeNs

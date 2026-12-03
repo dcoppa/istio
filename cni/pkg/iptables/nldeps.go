@@ -26,6 +26,8 @@ type NetlinkDependencies interface {
 	AddKataDNSCaptureAddress() error
 	DelKataDNSCaptureAddress() error
 	HasKataDNSCaptureAddress() (bool, error)
+	ExpireKataGuestDNSConnections() error
+	ExpireKataPassThroughDNSConnections() error
 }
 
 func RealNlDeps() NetlinkDependencies {
@@ -70,6 +72,14 @@ func (r *realDeps) HasKataDNSCaptureAddress() (bool, error) {
 	return HasKataDNSCaptureAddress()
 }
 
+func (r *realDeps) ExpireKataGuestDNSConnections() error {
+	return ExpireKataGuestDNSConnections()
+}
+
+func (r *realDeps) ExpireKataPassThroughDNSConnections() error {
+	return ExpireKataPassThroughDNSConnections()
+}
+
 type emptyDeps struct{}
 
 func EmptyNlDeps() NetlinkDependencies {
@@ -110,4 +120,12 @@ func (r *emptyDeps) DelKataDNSCaptureAddress() error {
 
 func (r *emptyDeps) HasKataDNSCaptureAddress() (bool, error) {
 	return false, nil
+}
+
+func (r *emptyDeps) ExpireKataGuestDNSConnections() error {
+	return nil
+}
+
+func (r *emptyDeps) ExpireKataPassThroughDNSConnections() error {
+	return nil
 }

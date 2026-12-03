@@ -63,6 +63,14 @@ func DelKataDNSCaptureAddress() error {
 	return errors.New("not implemented on this platform")
 }
 
+func ExpireKataPassThroughDNSConnections() error {
+	return errors.New("not implemented on this platform")
+}
+
+func ExpireKataGuestDNSConnections() error {
+	return errors.New("not implemented on this platform")
+}
+
 func HasKataDNSCaptureAddress() (bool, error) {
 	return false, errors.New("not implemented on this platform")
 }
