@@ -1,0 +1,21 @@
+apiVersion: release-notes/v2
+
+kind: feature
+
+area: traffic-management
+
+issue: []
+
+# releaseNotes is a markdown listing of any user facing changes. This will appear in the
+# release notes.
+releaseNotes:
+- |
+    **Improved** DNS capture in the experimental Kata Containers mode of Istio CNI for pods with
+    IPv4 addresses only. When the ztunnel a pod is sent to announces that it serves the DNS capture
+    address, and acknowledges the pod, the guest's DNS queries are redirected to `169.254.7.53` in
+    the pod network namespace instead of `127.0.0.1`, which no longer requires `route_localnet` for
+    DNS. A pod added to the mesh while ztunnel announces that its DNS proxy is disabled bypasses DNS
+    capture, and its queries go to the guest's resolvers, until it is removed from the mesh and
+    added again, or restarted. If ztunnel is rolled back to a version that does not serve the
+    address, pods already redirected to it get no DNS answers until they are added to the mesh
+    again, or restarted.

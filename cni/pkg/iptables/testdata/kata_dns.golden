@@ -1,3 +1,4 @@
+iptables-save -t nat
 iptables-save
 ip6tables-save
 * mangle
@@ -13,10 +14,13 @@ ip6tables-save
 COMMIT
 * nat
 -N ISTIO_PRERT
+-N ISTIO_KATA_DNS
 -N ISTIO_POSTRT
 -A PREROUTING -j ISTIO_PRERT
--A ISTIO_PRERT -i tap0_kata -p udp -m udp --dport 53 -j DNAT --to-destination 127.0.0.1:15053
--A ISTIO_PRERT -i tap0_kata -p tcp --dport 53 -j DNAT --to-destination 127.0.0.1:15053
+-A ISTIO_PRERT -i tap0_kata -p udp -m udp --dport 53 -j ISTIO_KATA_DNS
+-A ISTIO_PRERT -i tap0_kata -p tcp --dport 53 -j ISTIO_KATA_DNS
+-A ISTIO_KATA_DNS -p udp -j DNAT --to-destination 127.0.0.1:15053
+-A ISTIO_KATA_DNS -p tcp -j DNAT --to-destination 127.0.0.1:15053
 -A ISTIO_PRERT -i tap0_kata -p tcp -j REDIRECT --to-ports 15001
 -A POSTROUTING -j ISTIO_POSTRT
 -A ISTIO_POSTRT -s 169.254.7.127 -o tap0_kata -j SNAT --to-source 10.244.0.1

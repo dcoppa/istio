@@ -23,6 +23,9 @@ type NetlinkDependencies interface {
 	DelLoopbackRoutes(cfg *config.AmbientConfig) error
 	AddKataHairpinIPRule() error
 	DelKataHairpinIPRule() error
+	AddKataDNSCaptureAddress() error
+	DelKataDNSCaptureAddress() error
+	HasKataDNSCaptureAddress() (bool, error)
 }
 
 func RealNlDeps() NetlinkDependencies {
@@ -55,6 +58,18 @@ func (r *realDeps) DelKataHairpinIPRule() error {
 	return DelKataHairpinIPRule()
 }
 
+func (r *realDeps) AddKataDNSCaptureAddress() error {
+	return AddKataDNSCaptureAddress()
+}
+
+func (r *realDeps) DelKataDNSCaptureAddress() error {
+	return DelKataDNSCaptureAddress()
+}
+
+func (r *realDeps) HasKataDNSCaptureAddress() (bool, error) {
+	return HasKataDNSCaptureAddress()
+}
+
 type emptyDeps struct{}
 
 func EmptyNlDeps() NetlinkDependencies {
@@ -83,4 +98,16 @@ func (r *emptyDeps) AddKataHairpinIPRule() error {
 
 func (r *emptyDeps) DelKataHairpinIPRule() error {
 	return nil
+}
+
+func (r *emptyDeps) AddKataDNSCaptureAddress() error {
+	return nil
+}
+
+func (r *emptyDeps) DelKataDNSCaptureAddress() error {
+	return nil
+}
+
+func (r *emptyDeps) HasKataDNSCaptureAddress() (bool, error) {
+	return false, nil
 }

@@ -28,6 +28,7 @@ import (
 
 	"istio.io/istio/cni/pkg/config"
 	"istio.io/istio/cni/pkg/iptables"
+	"istio.io/istio/pkg/zdsapi"
 )
 
 //go:embed testdata/cgroupns
@@ -38,6 +39,10 @@ type fakeZtunnel struct {
 	addedPods   atomic.Int32
 	addError    error
 	delError    error
+	// dnsCaptureAddresses is what the ztunnel announces in its hello: nil for a ztunnel
+	// that predates the announcement.
+	dnsCaptureAddresses *bool
+	addTargetError      error
 }
 
 func (f *fakeZtunnel) Run(ctx context.Context) {
@@ -48,7 +53,11 @@ func (f *fakeZtunnel) PodDeleted(ctx context.Context, uid string) error {
 	return f.delError
 }
 
-func (f *fakeZtunnel) PodAdded(ctx context.Context, pod *corev1.Pod, netns Netns) error {
+func (f *fakeZtunnel) AddTarget(ctx context.Context) (ZtunnelTarget, error) {
+	return ZtunnelTarget{hello: &zdsapi.ZdsHello{DnsCaptureAddresses: f.dnsCaptureAddresses}}, f.addTargetError
+}
+
+func (f *fakeZtunnel) PodAdded(ctx context.Context, target ZtunnelTarget, pod *corev1.Pod, netns Netns) error {
 	f.addedPods.Add(1)
 	return f.addError
 }
@@ -203,6 +212,8 @@ type fakeIptablesDeps struct {
 	DelLoopbackRoutesCnt  atomic.Int32
 	AddKataHairpinCnt     atomic.Int32
 	DelKataHairpinCnt     atomic.Int32
+	AddKataDNSCaptureCnt  atomic.Int32
+	DelKataDNSCaptureCnt  atomic.Int32
 }
 
 var _ iptables.NetlinkDependencies = &fakeIptablesDeps{}
@@ -235,6 +246,20 @@ func (r *fakeIptablesDeps) AddKataHairpinIPRule() error {
 func (r *fakeIptablesDeps) DelKataHairpinIPRule() error {
 	r.DelKataHairpinCnt.Add(1)
 	return nil
+}
+
+func (r *fakeIptablesDeps) AddKataDNSCaptureAddress() error {
+	r.AddKataDNSCaptureCnt.Add(1)
+	return nil
+}
+
+func (r *fakeIptablesDeps) DelKataDNSCaptureAddress() error {
+	r.DelKataDNSCaptureCnt.Add(1)
+	return nil
+}
+
+func (r *fakeIptablesDeps) HasKataDNSCaptureAddress() (bool, error) {
+	return false, nil
 }
 
 type fakePodNetnsFinder struct {

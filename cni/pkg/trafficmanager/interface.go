@@ -26,6 +26,10 @@ import (
 type TrafficRuleManager interface {
 	CreateInpodRules(log *istiolog.Scope, podOverrides config.PodLevelOverrides) error
 	DeleteInpodRules(log *istiolog.Scope, podOverrides config.PodLevelOverrides) error
+	// SwitchKataDNS redirects the DNS queries of a Kata pod once ztunnel has acknowledged
+	// the pod: to the DNS capture address if that ztunnel serves it, and otherwise to
+	// 127.0.0.1. It runs inside the pod netns.
+	SwitchKataDNS(log *istiolog.Scope, toCaptureAddress bool) error
 	CreateHostRulesForHealthChecks() error
 	DeleteHostRules()
 	ReconcileModeEnabled() bool

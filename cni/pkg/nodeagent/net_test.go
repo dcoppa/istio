@@ -32,6 +32,9 @@ import (
 	"istio.io/api/annotation"
 	"istio.io/istio/cni/pkg/config"
 	"istio.io/istio/cni/pkg/iptables"
+	"istio.io/istio/cni/pkg/trafficmanager"
+	istiolog "istio.io/istio/pkg/log"
+	"istio.io/istio/pkg/ptr"
 	"istio.io/istio/pkg/test/util/assert"
 	"istio.io/istio/pkg/test/util/retry"
 	"istio.io/istio/tools/istio-iptables/pkg/dependencies"
@@ -702,4 +705,101 @@ func TestGetPodLevelOverridesKata(t *testing.T) {
 // sure the netns is closed eventually.
 func assertNSClosed(t *testing.T, closed *atomic.Bool) {
 	retry.UntilOrFail(t, closed.Load, retry.Timeout(5*time.Second), retry.Delay(20*time.Millisecond), retry.Message("NS not closed"))
+}
+
+// recordingTrafficManager records the pod-level overrides of the in-pod rules it creates,
+// and the DNS switches, with the number of pods ztunnel had acknowledged by then.
+type recordingTrafficManager struct {
+	trafficmanager.TrafficRuleManager
+	ztunnel   *fakeZtunnel
+	created   []config.PodLevelOverrides
+	switches  []dnsSwitch
+	switchErr error
+}
+
+type dnsSwitch struct {
+	ToCaptureAddress bool
+	AddedPods        int32
+}
+
+func (r *recordingTrafficManager) CreateInpodRules(_ *istiolog.Scope, podOverrides config.PodLevelOverrides) error {
+	r.created = append(r.created, podOverrides)
+	return nil
+}
+
+func (r *recordingTrafficManager) SwitchKataDNS(_ *istiolog.Scope, toCaptureAddress bool) error {
+	r.switches = append(r.switches, dnsSwitch{ToCaptureAddress: toCaptureAddress, AddedPods: r.ztunnel.addedPods.Load()})
+	return r.switchErr
+}
+
+// TestAddPodToMeshSwitchesDNSForItsZtunnel checks that a Kata pod's DNS capture address follows
+// the ztunnel the pod is sent to, and that its DNS is switched, to the address or away from
+// it, only once that ztunnel has acknowledged the pod.
+func TestAddPodToMeshSwitchesDNSForItsZtunnel(t *testing.T) {
+	setupLogging()
+	originalRuntimeClassNames := KataRuntimeClassNames
+	KataRuntimeClassNames = parseKataRuntimeClassNames("kata")
+	t.Cleanup(func() { KataRuntimeClassNames = originalRuntimeClassNames })
+	kata := "kata"
+	failure := errors.New("ztunnel failure")
+
+	cases := []struct {
+		name string
+		kata bool
+		// served is what the ztunnel announces: nil for a ztunnel that predates the announcement.
+		served       *bool
+		addTargetErr error
+		addErr       error
+		switchErr    error
+		wantAssign   bool
+		wantDisabled bool
+		wantAdded    int32
+		wantSwitches []dnsSwitch
+		wantErr      bool
+	}{
+		{name: "served", kata: true, served: ptr.Of(true), wantAssign: true, wantAdded: 1, wantSwitches: []dnsSwitch{{true, 1}}},
+		{name: "older ztunnel", kata: true, wantAdded: 1, wantSwitches: []dnsSwitch{{false, 1}}},
+		// Its DNS proxy serves neither address.
+		{name: "DNS proxy disabled", kata: true, served: ptr.Of(false), wantDisabled: true, wantAdded: 1},
+		{name: "not acknowledged", kata: true, served: ptr.Of(true), addErr: failure, wantAssign: true, wantAdded: 1, wantErr: true},
+		{name: "not acknowledged by an older ztunnel", kata: true, addErr: failure, wantAdded: 1, wantErr: true},
+		{
+			name: "not switched", kata: true, served: ptr.Of(true), switchErr: failure,
+			wantAssign: true, wantAdded: 1, wantSwitches: []dnsSwitch{{true, 1}}, wantErr: true,
+		},
+		{name: "no ztunnel", kata: true, served: ptr.Of(true), addTargetErr: failure, wantErr: true},
+		{name: "not kata", served: ptr.Of(true), wantAdded: 1},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			fixture := getTestFixure(ctx)
+			fixture.ztunnelServer.dnsCaptureAddresses = tt.served
+			fixture.ztunnelServer.addTargetError = tt.addTargetErr
+			fixture.ztunnelServer.addError = tt.addErr
+			rules := &recordingTrafficManager{ztunnel: fixture.ztunnelServer, switchErr: tt.switchErr}
+			fixture.netServer.trafficManager = rules
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "bar", UID: "863b91d4-4b68-4efa-917f-4b560e3e86aa"},
+				Status:     corev1.PodStatus{PodIP: "99.9.9.9", PodIPs: []corev1.PodIP{{IP: "99.9.9.9"}}},
+			}
+			if tt.kata {
+				pod.Spec.RuntimeClassName = &kata
+			}
+
+			err := fixture.netServer.AddPodToMesh(ctx, pod, []netip.Addr{netip.MustParseAddr("99.9.9.9")}, "fakenetns")
+			assert.Equal(t, err != nil, tt.wantErr)
+			assert.Equal(t, len(rules.created), 1)
+			assert.Equal(t, rules.created[0].AssignKataDNSCaptureAddress, tt.wantAssign)
+			assert.Equal(t, rules.created[0].KataDNSProxyDisabled, tt.wantDisabled)
+			assert.Equal(t, fixture.ztunnelServer.addedPods.Load(), tt.wantAdded)
+			assert.Equal(t, rules.switches, tt.wantSwitches)
+
+			// Pods are reconciled at startup, before any ztunnel has said hello.
+			assert.NoError(t, fixture.netServer.reconcileExistingPod(pod))
+			assert.Equal(t, rules.created[1].AssignKataDNSCaptureAddress, false)
+			assert.Equal(t, rules.created[1].KataDNSProxyDisabled, false)
+		})
+	}
 }

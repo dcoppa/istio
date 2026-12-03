@@ -37,6 +37,9 @@ const (
 	ChainInpodOutput     = "ISTIO_OUTPUT"
 	ChainInpodPrerouting = "ISTIO_PRERT"
 	ChainHostPostrouting = "ISTIO_POSTRT"
+	// ChainKataDNS holds the DNAT of the DNS queries from a Kata guest. Only
+	// redirectKataDNS changes its target, atomically, after the rules are in place.
+	ChainKataDNS = "ISTIO_KATA_DNS"
 )
 
 type IptablesConfigurator struct {
@@ -126,7 +129,7 @@ func (cfg *IptablesConfigurator) DeleteInpodRules(
 	cfg.executeDeleteCommands(log, podOverrides.Kata)
 	inpodErrs = append(inpodErrs, cfg.delInpodMarkIPRule(), cfg.delLoopbackRoute())
 	if podOverrides.Kata {
-		inpodErrs = append(inpodErrs, cfg.nlDeps.DelKataHairpinIPRule())
+		inpodErrs = append(inpodErrs, cfg.nlDeps.DelKataHairpinIPRule(), cfg.nlDeps.DelKataDNSCaptureAddress())
 	}
 	return errors.Join(inpodErrs...)
 }
@@ -161,15 +164,18 @@ func (cfg *IptablesConfigurator) executeDeleteCommands(log *istiolog.Scope, kata
 	}
 
 	// Usually, ISTIO_POSTRT exists only on the host netns, but in Kata, we also place it in the pod netns, so we need to delete it there too.
+	// Kata pods also have the DNAT of their DNS queries in a chain of its own.
 	if kata {
 		deleteJumpsCmds = append(deleteJumpsCmds,
 			[]string{"-t", "nat", "-D", "POSTROUTING", "-j", ChainHostPostrouting},
 		)
 		deleteFlushCmds = append(deleteFlushCmds,
 			[]string{"-t", "nat", "-F", ChainHostPostrouting},
+			[]string{"-t", "nat", "-F", ChainKataDNS},
 		)
 		deleteCmds = append(deleteCmds,
 			[]string{"-t", "nat", "-X", ChainHostPostrouting},
+			[]string{"-t", "nat", "-X", ChainKataDNS},
 		)
 	}
 

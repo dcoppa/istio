@@ -42,6 +42,12 @@ const (
 	ProbeIPSet                  = "istio-inpod-probes"
 )
 
+// DNSCaptureIPv4 is the IPv4 DNS capture address. It needs to match DNS_CAPTURE_IPV4 in ztunnel.
+// DNS queries from a Kata guest arrive in the pod network namespace on a Kata tap. They are
+// DNATed to this address, which the node agent assigns on lo, and ztunnel's DNS proxy
+// listens on it.
+var DNSCaptureIPv4 = netip.AddrFrom4([4]byte{169, 254, 7, 53})
+
 // PodDNSOverride represents DNS proxy configuration for a pod
 type PodDNSOverride int
 
@@ -59,6 +65,13 @@ type PodLevelOverrides struct {
 	DNSProxy          PodDNSOverride
 	// Kata is true when the pod runs under a configured kata-containers RuntimeClass.
 	Kata bool
+	// AssignKataDNSCaptureAddress assigns the DNS capture address of a Kata pod, for the
+	// ztunnel the pod is sent to, which serves it. DNS is redirected to the address once
+	// that ztunnel has acknowledged the pod.
+	AssignKataDNSCaptureAddress bool
+	// KataDNSProxyDisabled is true when the ztunnel a Kata pod is sent to has announced that
+	// its DNS proxy is disabled, so that it serves neither the DNS capture address nor 127.0.0.1.
+	KataDNSProxyDisabled bool
 }
 
 // AmbientConfig represents the "global"/per-instance configuration for Ambient mode traffic management

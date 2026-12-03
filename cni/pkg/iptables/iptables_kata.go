@@ -29,6 +29,7 @@ import (
 	"istio.io/istio/pkg/slices"
 	"istio.io/istio/pkg/util/sets"
 	"istio.io/istio/tools/istio-iptables/pkg/builder"
+	iptablesconstants "istio.io/istio/tools/istio-iptables/pkg/constants"
 )
 
 type kataInpodConfig struct {
@@ -42,7 +43,20 @@ type kataInpodConfig struct {
 	ipv6           bool
 	podInterfaceV6 string
 	podIPv6        []netip.Addr
+
+	// dnsCaptureAddress is true when DNS queries from the guest are DNATed to the DNS
+	// capture address rather than to 127.0.0.1.
+	dnsCaptureAddress bool
+	// dnsBypass is true when DNS capture is bypassed for the pod: DNS queries from the
+	// guest jump to an empty ChainKataDNS, which records the decision, and go on to the
+	// resolvers the guest asks.
+	dnsBypass bool
 }
+
+var (
+	kataDNSProxyLoopback = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), config.DNSCapturePort).String()
+	kataDNSProxyCapture  = netip.AddrPortFrom(config.DNSCaptureIPv4, config.DNSCapturePort).String()
+)
 
 // createInpodRulesKata is the kata-mode counterpart to
 // (*IptablesConfigurator).CreateInpodRules. It runs inside the pod netns.
@@ -105,20 +119,48 @@ func (cfg *IptablesConfigurator) createInpodRulesKata(log *istiolog.Scope, podOv
 		redirectDNS = false
 	}
 
+	// The rules keep the DNS redirection that is installed: only SwitchKataDNS changes it,
+	// once the ztunnel the pod was sent to has acknowledged it. A pod whose ztunnel is
+	// replaced by one that does not serve the address, after a rollback or with ztunnel's DNS
+	// proxy disabled, gets no DNS answers until it is added to the mesh again, or restarted.
+	if redirectDNS {
+		installed, dnsProxy, err := cfg.installedKataDNS(log)
+		if err != nil {
+			return fmt.Errorf("failed to read the DNS redirection: %v", err)
+		}
+		kataCfg.dnsCaptureAddress = dnsProxy == kataDNSProxyCapture
+		// A ztunnel whose DNS proxy is disabled serves neither address. A pod that is not
+		// redirected yet bypasses DNS capture, and keeps bypassing it when the rules are
+		// rebuilt before any ztunnel has said hello, as the node agent does when it starts.
+		// A pod that is redirected keeps its redirection, as rules never change on a pod
+		// whose ztunnel has not acknowledged it.
+		if installed && dnsProxy == "" || !installed && podOverrides.KataDNSProxyDisabled {
+			log.Infof("kata mode: ztunnel's DNS proxy is disabled, DNS capture is bypassed for this pod")
+			kataCfg.dnsBypass = true
+			redirectDNS = false
+		}
+	}
+
 	kataConfigurator := *cfg
 	kataConfig := *cfg.cfg
 	kataConfig.EnableIPv6 = kataCfg.ipv6
 	kataConfigurator.cfg = &kataConfig
 
 	if kataCfg.ipv4 {
-		// DNS interception requires DNATing VM-originated DNS queries to
-		// 127.0.0.1:15053 (ztunnel's DNS proxy). The packet arrives on a
+		// Without the DNS capture address, DNS interception DNATs VM-originated
+		// DNS queries to 127.0.0.1:15053 (ztunnel's DNS proxy). The packet arrives on a
 		// Kata tap with dst=kube-dns; route_localnet must be enabled for the
 		// kernel to route loopback addresses on a non-loopback ingress iface.
 		// The Kata runtime's port-forward NAT depends on it too: it DNATs
 		// connections to 127.0.0.1 to the pod's IPv4 address, behind a tap.
 		if err := writeSysctl("/proc/sys/net/ipv4/conf/all/route_localnet", "1"); err != nil {
 			log.Warnf("kata mode: failed to enable route_localnet (DNS interception may fail): %v", err)
+		}
+	}
+
+	if redirectDNS && podOverrides.AssignKataDNSCaptureAddress {
+		if err := kataConfigurator.nlDeps.AddKataDNSCaptureAddress(); err != nil {
+			return fmt.Errorf("failed to assign the DNS capture address: %v", err)
 		}
 	}
 
@@ -141,7 +183,80 @@ func (cfg *IptablesConfigurator) createInpodRulesKata(log *istiolog.Scope, podOv
 		log.Errorf("failed to apply iptables rules: %v", err)
 		return err
 	}
+	if !redirectDNS {
+		if err := kataConfigurator.nlDeps.DelKataDNSCaptureAddress(); err != nil {
+			return fmt.Errorf("failed to remove the DNS capture address: %v", err)
+		}
+	}
 	return nil
+}
+
+// SwitchKataDNS redirects the DNS queries of a Kata pod once the ztunnel the pod was sent to
+// has acknowledged it, and so serves it: to the DNS capture address when that ztunnel serves
+// the address, and otherwise to 127.0.0.1, before the address is removed. It runs inside
+// the pod netns, and leaves a pod whose DNS is not redirected alone.
+func (cfg *IptablesConfigurator) SwitchKataDNS(log *istiolog.Scope, toCaptureAddress bool) error {
+	if toCaptureAddress {
+		assigned, err := cfg.nlDeps.HasKataDNSCaptureAddress()
+		if err != nil {
+			return fmt.Errorf("failed to look up the DNS capture address: %v", err)
+		}
+		if !assigned {
+			return nil
+		}
+		return cfg.redirectKataDNS(log, kataDNSProxyCapture)
+	}
+	_, dnsProxy, err := cfg.installedKataDNS(log)
+	if err != nil {
+		return fmt.Errorf("failed to read the DNS redirection: %v", err)
+	}
+	// The address is removed once no rule DNATs to it, so that the queries are never
+	// routed out of the pod to an address that is no longer local.
+	if dnsProxy == kataDNSProxyCapture {
+		if err := cfg.redirectKataDNS(log, kataDNSProxyLoopback); err != nil {
+			return fmt.Errorf("failed to redirect DNS to 127.0.0.1: %v", err)
+		}
+	}
+	if err := cfg.nlDeps.DelKataDNSCaptureAddress(); err != nil {
+		return fmt.Errorf("failed to remove the DNS capture address: %v", err)
+	}
+	return nil
+}
+
+// redirectKataDNS replaces the DNAT target of ChainKataDNS in one iptables-restore: declaring
+// an existing chain flushes it, even with --noflush.
+func (cfg *IptablesConfigurator) redirectKataDNS(log *istiolog.Scope, dnsProxy string) error {
+	data := strings.Join([]string{
+		"*nat",
+		":" + ChainKataDNS + " - [0:0]",
+		kataDNSRule("udp", dnsProxy),
+		kataDNSRule("tcp", dnsProxy),
+		"COMMIT",
+		"",
+	}, "\n")
+	return cfg.executeIptablesRestoreCommand(log, data, &cfg.iptV)
+}
+
+// installedKataDNS reports whether ChainKataDNS exists, and the DNS proxy it DNATs to: the
+// DNS capture address, 127.0.0.1, or none when DNS capture is bypassed.
+func (cfg *IptablesConfigurator) installedKataDNS(log *istiolog.Scope) (installed bool, dnsProxy string, err error) {
+	saved, err := cfg.ext.Run(log, true, iptablesconstants.IPTablesSave, &cfg.iptV, nil, "-t", "nat")
+	if err != nil {
+		return false, "", err
+	}
+	nat := saved.String()
+	installed = strings.Contains(nat, ":"+ChainKataDNS+" ")
+	for _, dnsProxy := range []string{kataDNSProxyCapture, kataDNSProxyLoopback} {
+		if strings.Contains(nat, kataDNSRule("udp", dnsProxy)) {
+			return installed, dnsProxy, nil
+		}
+	}
+	return installed, "", nil
+}
+
+// kataDNSRule is a rule of ChainKataDNS, as iptables-save prints it.
+func kataDNSRule(protocol, dnsProxy string) string {
+	return fmt.Sprintf("-A %s -p %s -j DNAT --to-destination %s", ChainKataDNS, protocol, dnsProxy)
 }
 
 // appendInpodRulesKata builds the complete in-pod iptables rule set for a
@@ -216,25 +331,35 @@ func (cfg *IptablesConfigurator) appendInpodRulesKataV4(
 		"--set-xmark", inpodTproxyMark,
 	)
 
-	if redirectDNS {
-		// VM-originated TCP and UDP DNS: DNAT to 127.0.0.1:15053.
-		// route_localnet=1 (set in createInpodRulesKata) is required.
+	if redirectDNS || kataCfg.dnsBypass {
+		// VM-originated TCP and UDP DNS: DNAT to ztunnel's DNS proxy, on the DNS capture
+		// address or on 127.0.0.1, which requires route_localnet=1 (set in
+		// createInpodRulesKata). ztunnel replies from the address it listens on, so
+		// conntrack can reverse the DNAT. When DNS capture is bypassed, ChainKataDNS is
+		// empty and the queries go on unchanged.
 		for _, tap := range kataCfg.taps {
 			b.AppendRuleV4(ChainInpodPrerouting, "nat",
 				"-i", tap,
 				"-p", "udp",
 				"-m", "udp",
 				"--dport", "53",
-				"-j", "DNAT",
-				"--to-destination", fmt.Sprintf("127.0.0.1:%d", config.DNSCapturePort),
+				"-j", ChainKataDNS,
 			)
 			b.AppendRuleV4(ChainInpodPrerouting, "nat",
 				"-i", tap,
 				"-p", "tcp",
 				"--dport", "53",
-				"-j", "DNAT",
-				"--to-destination", fmt.Sprintf("127.0.0.1:%d", config.DNSCapturePort),
+				"-j", ChainKataDNS,
 			)
+		}
+	}
+	if redirectDNS {
+		dnsProxy := kataDNSProxyLoopback
+		if kataCfg.dnsCaptureAddress {
+			dnsProxy = kataDNSProxyCapture
+		}
+		for _, protocol := range []string{"udp", "tcp"} {
+			b.AppendRuleV4(ChainKataDNS, "nat", "-p", protocol, "-j", "DNAT", "--to-destination", dnsProxy)
 		}
 		// Mark UDP replies from the upstream DNS server so policy routing
 		// delivers them to ztunnel's DNS proxy socket rather than forwarding

@@ -41,8 +41,31 @@ var ztunnelConnected = monitoring.NewGauge("ztunnel_connected",
 type ZtunnelServer interface {
 	Run(ctx context.Context)
 	PodDeleted(ctx context.Context, uid string) error
-	PodAdded(ctx context.Context, pod *v1.Pod, netns Netns) error
+	// AddTarget returns the ztunnel that added pods are sent to: the most recently connected
+	// one, once it has sent its hello.
+	AddTarget(ctx context.Context) (ZtunnelTarget, error)
+	PodAdded(ctx context.Context, target ZtunnelTarget, pod *v1.Pod, netns Netns) error
 	Close() error
+}
+
+// ZtunnelTarget is a ztunnel that a pod is sent to, with the hello it sent. A pod's rules
+// depend on what that ztunnel serves, so the pod is sent to the same one.
+type ZtunnelTarget struct {
+	conn  ZtunnelConnection
+	hello *zdsapi.ZdsHello
+}
+
+// ServesDNSCaptureAddresses reports whether the ztunnel serves the DNS capture addresses.
+func (t ZtunnelTarget) ServesDNSCaptureAddresses() bool {
+	return t.hello.GetDnsCaptureAddresses()
+}
+
+// ServesLoopbackDNS reports whether the ztunnel's DNS proxy serves 127.0.0.1. A ztunnel that
+// announces whether it serves the DNS capture addresses announces false when its DNS proxy is
+// disabled. One that predates the announcement is taken to serve 127.0.0.1, as istio-cni's DNS
+// capture assumes for every pod.
+func (t ZtunnelTarget) ServesLoopbackDNS() bool {
+	return t.hello.DnsCaptureAddresses == nil || t.hello.GetDnsCaptureAddresses()
 }
 
 /*
@@ -59,7 +82,42 @@ To clean up stale ztunnels
 
 type connMgr struct {
 	connectionSet []ZtunnelConnection
-	mu            sync.Mutex
+	// hellos holds the hello of each connection whose ztunnel has sent it, and helloSent
+	// a channel per connection that is closed then.
+	hellos    map[ZtunnelConnection]*zdsapi.ZdsHello
+	helloSent map[ZtunnelConnection]chan struct{}
+	mu        sync.Mutex
+}
+
+// setHello records the hello of a connection added with addConn. A ztunnel sends one.
+func (c *connMgr) setHello(conn ZtunnelConnection, hello *zdsapi.ZdsHello) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.hellos[conn] = hello
+	close(c.helloSent[conn])
+}
+
+// latestConnWithHello returns the most recently connected ztunnel once it has sent its hello.
+func (c *connMgr) latestConnWithHello(ctx context.Context) (ZtunnelTarget, error) {
+	c.mu.Lock()
+	if len(c.connectionSet) == 0 {
+		c.mu.Unlock()
+		return ZtunnelTarget{}, fmt.Errorf("no ztunnel connection")
+	}
+	conn := c.connectionSet[len(c.connectionSet)-1]
+	sent := c.helloSent[conn]
+	c.mu.Unlock()
+
+	select {
+	case <-sent:
+	case <-conn.Done():
+		return ZtunnelTarget{}, fmt.Errorf("ztunnel disconnected before its hello")
+	case <-ctx.Done():
+		return ZtunnelTarget{}, fmt.Errorf("context expired before the ztunnel hello: %v", ctx.Err())
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return ZtunnelTarget{conn: conn, hello: c.hellos[conn]}, nil
 }
 
 func (c *connMgr) addConn(conn ZtunnelConnection) {
@@ -67,6 +125,11 @@ func (c *connMgr) addConn(conn ZtunnelConnection) {
 	defer c.mu.Unlock()
 	log := log.WithLabels("conn_uuid", conn.UUID())
 	c.connectionSet = append(c.connectionSet, conn)
+	if c.hellos == nil {
+		c.hellos = map[ZtunnelConnection]*zdsapi.ZdsHello{}
+		c.helloSent = map[ZtunnelConnection]chan struct{}{}
+	}
+	c.helloSent[conn] = make(chan struct{})
 	log.Infof("new ztunnel connected, total connected: %v", len(c.connectionSet))
 	ztunnelConnected.RecordInt(int64(len(c.connectionSet)))
 }
@@ -99,6 +162,8 @@ func (c *connMgr) deleteConn(conn ZtunnelConnection) {
 		}
 	}
 	c.connectionSet = retainedConns
+	delete(c.hellos, conn)
+	delete(c.helloSent, conn)
 	log.Infof("ztunnel disconnected, total connected %s", len(c.connectionSet))
 	ztunnelConnected.RecordInt(int64(len(c.connectionSet)))
 }
@@ -120,6 +185,8 @@ type ztunnelServer struct {
 	conns             *connMgr
 	pods              PodNetnsCache
 	keepaliveInterval time.Duration
+	// dnsCaptureAddresses returns the DNS capture addresses assigned in a pod network namespace.
+	dnsCaptureAddresses func(Netns) (zdsapi.DnsCaptureAddresses, error)
 }
 
 var _ ZtunnelServer = &ztunnelServer{}
@@ -182,6 +249,7 @@ func (z *ztunnelServer) handleConn(ctx context.Context, conn ZtunnelConnection) 
 	}
 
 	log.WithLabels("version", m.Version, "dnsCaptureAddresses", m.GetDnsCaptureAddresses()).Infof("received hello from ztunnel")
+	z.conns.setHello(conn, m)
 	log.Debug("sending snapshot to ztunnel")
 	if err := z.sendSnapshot(ctx, conn); err != nil {
 		return err
@@ -251,6 +319,10 @@ func (z *ztunnelServer) handleConn(ctx context.Context, conn ZtunnelConnection) 
 	}
 }
 
+func (z *ztunnelServer) AddTarget(ctx context.Context) (ZtunnelTarget, error) {
+	return z.conns.latestConnWithHello(ctx)
+}
+
 func podToWorkload(pod *v1.Pod) *zdsapi.WorkloadInfo {
 	namespace := pod.ObjectMeta.Namespace
 	name := pod.ObjectMeta.Name
@@ -276,12 +348,20 @@ func (z *ztunnelServer) sendSnapshot(_ context.Context, conn ZtunnelConnection) 
 		}
 		if wl.Netns != nil {
 			fd := int(wl.Netns.Fd())
+			// NONE would make ztunnel stop listening on addresses the pod's DNS may be
+			// redirected to, so the snapshot is retried on the next connection instead.
+			var dnsCaptureAddresses zdsapi.DnsCaptureAddresses
+			dnsCaptureAddresses, err = z.dnsCaptureAddresses(wl.Netns)
+			if err != nil {
+				return fmt.Errorf("failed to look up the DNS capture addresses of pod %s: %v", uid, err)
+			}
 			log.Infof("sending pod to ztunnel as part of snapshot")
 			resp, err = conn.SendMsgAndWaitForAck(&zdsapi.WorkloadRequest{
 				Payload: &zdsapi.WorkloadRequest_Add{
 					Add: &zdsapi.AddWorkload{
-						Uid:          uid,
-						WorkloadInfo: wl.Workload,
+						Uid:                 uid,
+						WorkloadInfo:        wl.Workload,
+						DnsCaptureAddresses: dnsCaptureAddresses,
 					},
 				},
 			}, &fd)

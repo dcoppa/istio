@@ -16,9 +16,11 @@ package nodeagent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -32,8 +34,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"istio.io/istio/cni/pkg/iptables"
 	"istio.io/istio/pkg/maps"
 	"istio.io/istio/pkg/monitoring/monitortest"
+	"istio.io/istio/pkg/ptr"
 	"istio.io/istio/pkg/test/util/assert"
 	"istio.io/istio/pkg/zdsapi"
 )
@@ -387,7 +391,7 @@ func TestMultipleConnectedZtunnelsGetEvents(t *testing.T) {
 	defer tmpFileToClose.Close()
 
 	go func() {
-		errChan <- srv.ztunServer.PodAdded(ctx, firstNewPod, ns)
+		errChan <- addPod(ctx, srv.ztunServer, firstNewPod, ns)
 	}()
 
 	// Synchronously process pod add for client2
@@ -500,7 +504,7 @@ func TestZtunnelLatestConnFallsBackToPreviousIfNewestDisconnects(t *testing.T) {
 	defer tmpFileToClose.Close()
 
 	go func() {
-		errChan <- srv.ztunServer.PodAdded(ctx, firstNewPod, ns)
+		errChan <- addPod(ctx, srv.ztunServer, firstNewPod, ns)
 	}()
 
 	// Synchronously process pod add for client2
@@ -646,7 +650,7 @@ func TestZtunnelPodAdded(t *testing.T) {
 	defer tmpFileToClose.Close()
 
 	go func() {
-		errChan <- ztunnelServer.PodAdded(ctx, pod2, ns2)
+		errChan <- addPod(ctx, ztunnelServer, pod2, ns2)
 	}()
 	// read the msg to delete from ztunnel
 	m, fds = readRequest(t, ztunClient)
@@ -792,6 +796,7 @@ func startServerWithPodCache(ctx context.Context, podCache PodNetnsCache) struct
 	if err != nil {
 		panic(err)
 	}
+	ztServ.dnsCaptureAddresses = noDNSCaptureAddresses
 	go ztServ.Run(ctx)
 
 	return struct {
@@ -810,10 +815,17 @@ func createStoppedServer(podCache PodNetnsCache, uuid uuid.UUID, keepalive time.
 	if err != nil {
 		panic(err)
 	}
+	ztServ.dnsCaptureAddresses = noDNSCaptureAddresses
 	return struct {
 		ztunServer *ztunnelServer
 		addr       string
 	}{ztunServer: ztServ, addr: addr}
+}
+
+// noDNSCaptureAddresses stands in for the DNS capture address lookup, which cannot enter
+// the fake network namespaces of these tests.
+func noDNSCaptureAddresses(Netns) (zdsapi.DnsCaptureAddresses, error) {
+	return zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_NONE, nil
 }
 
 func connectZtClientToServer(addr string) *net.UnixConn {
@@ -897,4 +909,254 @@ type fakePodCache struct {
 
 func (f fakePodCache) ReadCurrentPodSnapshot() map[string]WorkloadInfo {
 	return maps.Clone(f.pods)
+}
+
+// addPod sends pod to the ztunnel that added pods are sent to.
+func addPod(ctx context.Context, z *ztunnelServer, pod *corev1.Pod, netns Netns) error {
+	target, err := z.AddTarget(ctx)
+	if err != nil {
+		return err
+	}
+	return z.PodAdded(ctx, target, pod, netns)
+}
+
+func TestZtunnelTargetServesLoopbackDNS(t *testing.T) {
+	for _, tt := range []struct {
+		announced *bool
+		want      bool
+	}{
+		{announced: nil, want: true}, // a ztunnel that predates the announcement
+		{announced: ptr.Of(true), want: true},
+		{announced: ptr.Of(false), want: false}, // its DNS proxy is disabled
+	} {
+		target := ZtunnelTarget{hello: &zdsapi.ZdsHello{Version: zdsapi.Version_V1, DnsCaptureAddresses: tt.announced}}
+		assert.Equal(t, target.ServesLoopbackDNS(), tt.want)
+	}
+}
+
+func TestAddTargetWaitsForTheHelloOfTheLatestZtunnel(t *testing.T) {
+	setupLogging()
+	srv := createStoppedServer(fakePodCache{}, uuid.New(), time.Second)
+	z := srv.ztunServer
+	defer z.Close()
+	ctx := context.Background()
+	addTarget := func() chan ZtunnelTarget {
+		targets := make(chan ZtunnelTarget, 1)
+		go func() {
+			target, err := z.AddTarget(ctx)
+			if err == nil {
+				targets <- target
+			}
+			close(targets)
+		}()
+		return targets
+	}
+
+	_, err := z.AddTarget(ctx)
+	assert.Error(t, err)
+
+	older := newZtunnelConnection((*net.UnixConn)(nil))
+	newer := newZtunnelConnection((*net.UnixConn)(nil))
+	z.conns.addConn(older)
+	z.conns.setHello(older, &zdsapi.ZdsHello{Version: zdsapi.Version_V1, DnsCaptureAddresses: ptr.Of(true)})
+	target := <-addTarget()
+	assert.Equal(t, target.conn == older, true)
+	assert.Equal(t, target.ServesDNSCaptureAddresses(), true)
+
+	// A pod is sent to the newest ztunnel, so its hello decides, even when an older one has
+	// already sent a different one.
+	z.conns.addConn(newer)
+	targets := addTarget()
+	select {
+	case target := <-targets:
+		t.Fatalf("got %v before the newest ztunnel sent its hello", target)
+	case <-time.After(50 * time.Millisecond):
+	}
+	z.conns.setHello(newer, &zdsapi.ZdsHello{Version: zdsapi.Version_V1})
+	target = <-targets
+	assert.Equal(t, target.conn == newer, true)
+	assert.Equal(t, target.ServesDNSCaptureAddresses(), false)
+
+	// Waiting for a hello stops with the context, and with the connection.
+	newest := newZtunnelConnection((*net.UnixConn)(nil))
+	z.conns.addConn(newest)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = z.AddTarget(cancelled)
+	assert.Error(t, err)
+	close(newest.Done())
+	_, err = z.AddTarget(ctx)
+	assert.Error(t, err)
+	// deleteConn would close Done again.
+	z.conns.connectionSet = z.conns.connectionSet[:2]
+	delete(z.conns.helloSent, newest)
+
+	z.conns.deleteConn(newer)
+	z.conns.deleteConn(older)
+	assert.Equal(t, len(z.conns.hellos), 0)
+	assert.Equal(t, len(z.conns.helloSent), 0)
+}
+
+// TestZtunnelGetsTheDNSCaptureAddresses checks that the AddWorkload messages of the snapshot
+// and of a pod added later carry the DNS capture addresses assigned in the pod's netns.
+func TestZtunnelGetsTheDNSCaptureAddresses(t *testing.T) {
+	setupLogging()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cache := &fakePodCache{}
+	closePods := fillCacheWithFakePods(cache, 1)
+	defer closePods()
+	addr := fmt.Sprintf("@testaddr%d", ztunnelTestCounter.Add(1))
+	z, err := newZtunnelServer(addr, cache, time.Second/10)
+	assert.NoError(t, err)
+	defer z.Close()
+	var failLookup atomic.Bool
+	z.dnsCaptureAddresses = func(Netns) (zdsapi.DnsCaptureAddresses, error) {
+		if failLookup.Load() {
+			return zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_NONE, errors.New("no netns")
+		}
+		return zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV4, nil
+	}
+	go z.Run(ctx)
+
+	client := connectZtClientToServer(addr)
+	defer client.Close()
+	sendHelloMsg(client, &zdsapi.ZdsHello{Version: zdsapi.Version_V1, DnsCaptureAddresses: ptr.Of(true)})
+
+	m, _ := readRequest(t, client)
+	assert.Equal(t, m.GetAdd().GetDnsCaptureAddresses(), zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV4)
+	sendAck(client)
+	m, _ = readRequest(t, client)
+	assert.Equal(t, m.GetSnapshotSent() != nil, true)
+	sendAck(client)
+
+	pod, ns, closeNs := podAndNetns()
+	defer closeNs.Close()
+	errChan := make(chan error)
+	go func() {
+		errChan <- addPod(ctx, z, pod, ns)
+	}()
+	m, _ = readRequest(t, client)
+	assert.Equal(t, m.GetAdd().GetUid(), string(pod.UID))
+	assert.Equal(t, m.GetAdd().GetDnsCaptureAddresses(), zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV4)
+	sendAck(client)
+	assert.NoError(t, <-errChan)
+
+	// A pod whose addresses cannot be looked up is not sent: the add is retried.
+	failLookup.Store(true)
+	err = addPod(ctx, z, pod, ns)
+	if err == nil || !strings.Contains(err.Error(), "DNS capture addresses") {
+		t.Fatalf("got error %v, want the lookup error", err)
+	}
+
+	// Nor is a snapshot: NONE would stop ztunnel listening on addresses the pod's DNS may
+	// be redirected to. The connection is closed, for ztunnel to reconnect.
+	client2 := connectZtClientToServer(addr)
+	defer client2.Close()
+	sendHelloMsg(client2, &zdsapi.ZdsHello{Version: zdsapi.Version_V1, DnsCaptureAddresses: ptr.Of(true)})
+	var oob [1024]byte
+	_, _, err = readProto[zdsapi.WorkloadRequest](client2, time.Second, oob[:])
+	var netErr net.Error
+	if err == nil || (errors.As(err, &netErr) && netErr.Timeout()) {
+		t.Fatalf("got error %v, want the connection closed", err)
+	}
+}
+
+// TestPodAddedGoesToItsTarget checks that a pod is sent to the ztunnel its rules were made
+// for, even when a newer one has connected since.
+func TestPodAddedGoesToItsTarget(t *testing.T) {
+	setupLogging()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := startServerWithPodCache(ctx, &fakePodCache{})
+	defer srv.ztunServer.Close()
+	connectWithEmptySnapshot := func() *net.UnixConn {
+		client := connectZtClientToServer(srv.addr)
+		sendHello(client)
+		m, _ := readRequest(t, client)
+		assert.Equal(t, m.GetSnapshotSent() != nil, true)
+		sendAck(client)
+		return client
+	}
+
+	older := connectWithEmptySnapshot()
+	defer older.Close()
+	target, err := srv.ztunServer.AddTarget(ctx)
+	assert.NoError(t, err)
+	newer := connectWithEmptySnapshot()
+	defer newer.Close()
+
+	pod, ns, closeNs := podAndNetns()
+	defer closeNs.Close()
+	errChan := make(chan error)
+	go func() {
+		errChan <- srv.ztunServer.PodAdded(ctx, target, pod, ns)
+	}()
+	m, _ := readRequest(t, older)
+	assert.Equal(t, m.GetAdd().GetUid(), string(pod.UID))
+	sendAck(older)
+	assert.NoError(t, <-errChan)
+}
+
+// TestZtunnelSnapshotStopsAtASendError checks that a snapshot whose AddWorkload is not
+// delivered is not reported as complete.
+func TestZtunnelSnapshotStopsAtASendError(t *testing.T) {
+	setupLogging()
+	conn := FakeZtunnelConnection()
+	cache := &fakePodCache{}
+	closePods := fillCacheWithFakePods(cache, 1)
+	defer closePods()
+	for uid, info := range cache.pods {
+		fd := int(info.Netns.Fd())
+		req := &zdsapi.WorkloadRequest{Payload: &zdsapi.WorkloadRequest_Add{Add: &zdsapi.AddWorkload{
+			Uid:          uid,
+			WorkloadInfo: info.Workload,
+		}}}
+		conn.On("SendMsgAndWaitForAck", req, &fd).Times(1).Return(nil, errors.New("sendmsg: broken pipe"))
+	}
+	conn.On("ReadHello").Return(&zdsapi.ZdsHello{Version: zdsapi.Version_V1}, nil)
+	conn.On("UUID").Return(uuid.New())
+	conn.On("Close").Return(nil)
+
+	srv := createStoppedServer(cache, uuid.New(), time.Second)
+	defer srv.ztunServer.Close()
+	assert.Error(t, srv.ztunServer.handleConn(context.Background(), conn))
+	conn.AssertExpectations(t)
+}
+
+// TestDNSCaptureAddressesInNetns looks up the DNS capture address in a real network namespace.
+func TestDNSCaptureAddressesInNetns(t *testing.T) {
+	setup(t)
+	ns, err := OpenNetns("/proc/self/ns/net")
+	assert.NoError(t, err)
+	defer ns.Close()
+
+	got, err := dnsCaptureAddresses(ns)
+	assert.NoError(t, err)
+	assert.Equal(t, got, zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_NONE)
+
+	assert.NoError(t, iptables.AddKataDNSCaptureAddress())
+	defer func() { assert.NoError(t, iptables.DelKataDNSCaptureAddress()) }()
+	got, err = dnsCaptureAddresses(ns)
+	assert.NoError(t, err)
+	assert.Equal(t, got, zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV4)
+
+	_, notNetns, closeNotNetns := podAndNetns()
+	defer closeNotNetns.Close()
+	_, err = dnsCaptureAddresses(notNetns)
+	assert.Error(t, err)
+}
+
+func sendHelloMsg(c *net.UnixConn, hello *zdsapi.ZdsHello) {
+	data, err := proto.Marshal(hello)
+	if err != nil {
+		panic(err)
+	}
+	if err := c.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		panic(err)
+	}
+	if _, err := c.Write(data); err != nil {
+		panic(err)
+	}
 }

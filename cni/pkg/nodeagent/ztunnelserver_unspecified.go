@@ -25,7 +25,7 @@ import (
 
 var errNotImplemented = errors.New("not implemented on this platform")
 
-func (z *ztunnelServer) PodAdded(ctx context.Context, pod *v1.Pod, netns Netns) error {
+func (z *ztunnelServer) PodAdded(ctx context.Context, target ZtunnelTarget, pod *v1.Pod, netns Netns) error {
 	return errNotImplemented
 }
 

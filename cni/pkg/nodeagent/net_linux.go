@@ -155,6 +155,13 @@ func (s *NetServer) AddPodToMesh(ctx context.Context, pod *corev1.Pod, podIPs []
 	}
 
 	podCfg := getPodLevelTrafficOverrides(pod)
+	// The rules depend on whether the ztunnel the pod is sent to serves the DNS capture
+	// address, so the pod is sent to that same ztunnel below.
+	target, targetErr := s.ztunnelServer.AddTarget(ctx)
+	if targetErr == nil && podCfg.Kata {
+		podCfg.AssignKataDNSCaptureAddress = target.ServesDNSCaptureAddresses()
+		podCfg.KataDNSProxyDisabled = !target.ServesLoopbackDNS()
+	}
 
 	log.Debug("calling CreateInpodRules")
 	if err := s.netnsRunner(openNetns, func() error {
@@ -175,9 +182,23 @@ func (s *NetServer) AddPodToMesh(ctx context.Context, pod *corev1.Pod, podIPs []
 	//
 	// Additionally, unlike the other errors, it is safe to retry regular errors with another
 	// `AddPodToMesh`, in case a ztunnel connection later becomes available.
+	if targetErr != nil {
+		return targetErr
+	}
 	log.Debug("notifying subscribed node proxies")
-	if err := s.sendPodToZtunnelAndWaitForAck(ctx, pod, openNetns); err != nil {
+	if err := s.sendPodToZtunnelAndWaitForAck(ctx, target, pod, openNetns); err != nil {
 		return err
+	}
+	// DNS is redirected for the pod's ztunnel only once that ztunnel has acknowledged the pod,
+	// and so listens for it: if the ztunnel disconnects or rejects the pod, the DNS path that
+	// works stays in place. A ztunnel whose DNS proxy is disabled serves neither address, so
+	// the pod's DNS is left as it is.
+	if podCfg.Kata && target.ServesLoopbackDNS() {
+		if err := s.netnsRunner(openNetns, func() error {
+			return s.trafficManager.SwitchKataDNS(log, target.ServesDNSCaptureAddresses())
+		}); err != nil {
+			return fmt.Errorf("failed to redirect DNS: %v", err)
+		}
 	}
 	return nil
 }
@@ -298,8 +319,8 @@ func (s *NetServer) getNetns(pod *corev1.Pod) (Netns, error) {
 	return openNetns, nil
 }
 
-func (s *NetServer) sendPodToZtunnelAndWaitForAck(ctx context.Context, pod *corev1.Pod, netns Netns) error {
-	return s.ztunnelServer.PodAdded(ctx, pod, netns)
+func (s *NetServer) sendPodToZtunnelAndWaitForAck(ctx context.Context, target ZtunnelTarget, pod *corev1.Pod, netns Netns) error {
+	return s.ztunnelServer.PodAdded(ctx, target, pod, netns)
 }
 
 func (s *NetServer) buildZtunnelSnapshot(ambientPodUIDs map[types.UID]*corev1.Pod) error {

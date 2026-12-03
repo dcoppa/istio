@@ -89,6 +89,14 @@ func (m *IptablesTrafficManager) DeleteInpodRules(log *istiolog.Scope, podOverri
 	return m.podIptables.DeleteInpodRules(log, podOverrides)
 }
 
+// SwitchKataDNS redirects the DNS queries of a Kata pod once ztunnel has acknowledged the pod
+func (m *IptablesTrafficManager) SwitchKataDNS(log *istiolog.Scope, toCaptureAddress bool) error {
+	if m.podIptables == nil {
+		return fmt.Errorf("pod iptables configurator not available (this is likely a host-only traffic manager)")
+	}
+	return m.podIptables.SwitchKataDNS(log, toCaptureAddress)
+}
+
 // CreateHostRulesForHealthChecks creates host-level iptables rules for health check handling
 func (m *IptablesTrafficManager) CreateHostRulesForHealthChecks() error {
 	if m.hostIptables == nil {

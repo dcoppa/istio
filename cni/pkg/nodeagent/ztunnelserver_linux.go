@@ -24,6 +24,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	v1 "k8s.io/api/core/v1"
 
+	"istio.io/istio/cni/pkg/iptables"
 	"istio.io/istio/cni/pkg/pluginlistener"
 	"istio.io/istio/pkg/zdsapi"
 )
@@ -240,22 +241,42 @@ func newZtunnelServer(addr string, pods PodNetnsCache, keepaliveInterval time.Du
 		conns: &connMgr{
 			connectionSet: []ZtunnelConnection{},
 		},
-		pods:              pods,
-		keepaliveInterval: keepaliveInterval,
+		pods:                pods,
+		keepaliveInterval:   keepaliveInterval,
+		dnsCaptureAddresses: dnsCaptureAddresses,
 	}, nil
 }
 
-func (z *ztunnelServer) PodAdded(ctx context.Context, pod *v1.Pod, netns Netns) error {
-	latestConn, err := z.conns.LatestConn()
+// dnsCaptureAddresses returns the DNS capture addresses assigned in the pod network namespace.
+func dnsCaptureAddresses(netns Netns) (zdsapi.DnsCaptureAddresses, error) {
+	var assigned bool
+	err := NetnsDo(netns, func() error {
+		var err error
+		assigned, err = iptables.HasKataDNSCaptureAddress()
+		return err
+	})
 	if err != nil {
-		return fmt.Errorf("no ztunnel connection")
+		return zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_NONE, err
 	}
+	if assigned {
+		return zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_IPV4, nil
+	}
+	return zdsapi.DnsCaptureAddresses_DNS_CAPTURE_ADDRESSES_NONE, nil
+}
+
+func (z *ztunnelServer) PodAdded(ctx context.Context, target ZtunnelTarget, pod *v1.Pod, netns Netns) error {
+	conn := target.conn
 
 	uid := string(pod.ObjectMeta.UID)
 
+	dnsCaptureAddresses, err := z.dnsCaptureAddresses(netns)
+	if err != nil {
+		return fmt.Errorf("failed to look up the DNS capture addresses: %v", err)
+	}
 	add := &zdsapi.AddWorkload{
-		WorkloadInfo: podToWorkload(pod),
-		Uid:          uid,
+		WorkloadInfo:        podToWorkload(pod),
+		Uid:                 uid,
+		DnsCaptureAddresses: dnsCaptureAddresses,
 	}
 	r := &zdsapi.WorkloadRequest{
 		Payload: &zdsapi.WorkloadRequest_Add{
@@ -267,13 +288,13 @@ func (z *ztunnelServer) PodAdded(ctx context.Context, pod *v1.Pod, netns Netns) 
 		"name", add.WorkloadInfo.Name,
 		"namespace", add.WorkloadInfo.Namespace,
 		"serviceAccount", add.WorkloadInfo.ServiceAccount,
-		"conn_uuid", latestConn.UUID(),
+		"conn_uuid", conn.UUID(),
 	)
 
 	log.Infof("sending pod add to ztunnel")
 
 	fd := int(netns.Fd())
-	resp, err := latestConn.Send(ctx, r, &fd)
+	resp, err := conn.Send(ctx, r, &fd)
 	if err != nil {
 		return err
 	}

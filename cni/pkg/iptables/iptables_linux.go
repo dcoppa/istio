@@ -119,6 +119,67 @@ func kataHairpinIPRule() *netlink.Rule {
 	return rule
 }
 
+// AddKataDNSCaptureAddress assigns the IPv4 DNS capture address to lo, for ztunnel's DNS
+// proxy to listen on. DNS queries from the guest are DNATed to it, and ztunnel's replies
+// leave from it, which lets conntrack reverse the DNAT.
+func AddKataDNSCaptureAddress() error {
+	lo, err := netlink.LinkByName("lo")
+	if err != nil {
+		return err
+	}
+	err = netlink.AddrAdd(lo, kataDNSCaptureAddress())
+	if errors.Is(err, unix.EEXIST) {
+		return nil
+	}
+	return err
+}
+
+// DelKataDNSCaptureAddress removes the address assigned by AddKataDNSCaptureAddress. It is
+// called for every Kata pod, so an absent address is not an error. The connections DNATed to
+// the address are expired first: their packets would otherwise keep going to it, as a guest
+// keeps using the same UDP socket for its DNS queries.
+func DelKataDNSCaptureAddress() error {
+	assigned, err := HasKataDNSCaptureAddress()
+	if err != nil || !assigned {
+		return err
+	}
+	filter := &netlink.ConntrackFilter{}
+	if err := filter.AddIP(netlink.ConntrackReplySrcIP, cniconfig.DNSCaptureIPv4.AsSlice()); err != nil {
+		return err
+	}
+	// Removing the address goes ahead without it: the connections expire on their own.
+	if _, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, filter); err != nil {
+		log.Warnf("failed to expire the connections to the DNS capture address: %v", err)
+	}
+	lo, err := netlink.LinkByName("lo")
+	if err != nil {
+		return err
+	}
+	return netlink.AddrDel(lo, kataDNSCaptureAddress())
+}
+
+// HasKataDNSCaptureAddress reports whether lo has the IPv4 DNS capture address.
+func HasKataDNSCaptureAddress() (bool, error) {
+	lo, err := netlink.LinkByName("lo")
+	if err != nil {
+		return false, err
+	}
+	addrs, err := netlink.AddrList(lo, unix.AF_INET)
+	if err != nil {
+		return false, err
+	}
+	for _, addr := range addrs {
+		if addr.IP.Equal(cniconfig.DNSCaptureIPv4.AsSlice()) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func kataDNSCaptureAddress() *netlink.Addr {
+	return &netlink.Addr{IPNet: &net.IPNet{IP: cniconfig.DNSCaptureIPv4.AsSlice(), Mask: net.CIDRMask(32, 32)}}
+}
+
 func AddLoopbackRoutes(cfg *cniconfig.AmbientConfig) error {
 	return forEachLoopbackRoute(cfg, "add", netlink.RouteReplace)
 }

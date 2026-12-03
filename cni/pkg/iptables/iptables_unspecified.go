@@ -27,6 +27,10 @@ func (cfg *IptablesConfigurator) createInpodRulesKata(_ *istiolog.Scope, _ confi
 	return errors.New("not implemented on this platform")
 }
 
+func (cfg *IptablesConfigurator) SwitchKataDNS(_ *istiolog.Scope, _ bool) error {
+	return errors.New("not implemented on this platform")
+}
+
 func AddInpodMarkIPRule(cfg *config.AmbientConfig) error {
 	return errors.New("not implemented on this platform")
 }
@@ -49,6 +53,18 @@ func AddKataHairpinIPRule() error {
 
 func DelKataHairpinIPRule() error {
 	return errors.New("not implemented on this platform")
+}
+
+func AddKataDNSCaptureAddress() error {
+	return errors.New("not implemented on this platform")
+}
+
+func DelKataDNSCaptureAddress() error {
+	return errors.New("not implemented on this platform")
+}
+
+func HasKataDNSCaptureAddress() (bool, error) {
+	return false, errors.New("not implemented on this platform")
 }
 
 func discoverPodIPs() ([]netip.Addr, []netip.Addr) {

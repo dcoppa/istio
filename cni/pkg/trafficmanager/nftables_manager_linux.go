@@ -72,6 +72,11 @@ func (m *NftablesTrafficManager) DeleteInpodRules(log *istiolog.Scope, podOverri
 	return m.podNftables.DeleteInpodRules(log, podOverrides)
 }
 
+// SwitchKataDNS is not supported: nftables rejects Kata pods.
+func (m *NftablesTrafficManager) SwitchKataDNS(_ *istiolog.Scope, _ bool) error {
+	return fmt.Errorf("kata mode is not supported with the nftables traffic manager")
+}
+
 // CreateHostRulesForHealthChecks creates host-level nftables rules for health check handling
 func (m *NftablesTrafficManager) CreateHostRulesForHealthChecks() error {
 	if m.hostNftables == nil {
